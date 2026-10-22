@@ -48,6 +48,11 @@ type Status struct {
 	Err       string         `json:"error,omitempty"`
 	CanStart  bool           `json:"can_start"`
 	Extra     map[string]any `json:"extra,omitempty"`
+	// Placed is when the model loading or loaded was fitted to the memory
+	// then free (zero: not known, or the engine does not fit its loads). A
+	// load fitted while another engine still held the cards can be unloaded
+	// and loaded again to get the room it has now.
+	Placed time.Time `json:"-"`
 
 	procs []win.Proc // what Release would kill, with start times
 }

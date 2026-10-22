@@ -206,6 +206,7 @@ type Broker struct {
 	wake         chan struct{}
 	noticed      map[string]time.Time
 	since        map[string]time.Time // when each engine started occupying the cards
+	reseat       map[string]*reseatMark
 	aground      map[string]*agroundRec
 	remote       func() (ip, errText string)
 	rec          *harbor.Recorder // the dashboard's history; nil keeps none
@@ -243,7 +244,7 @@ func New(cfg *config.Config, tel *telemetry.Sampler, ev *events.Log, det *detect
 		headroomDone: map[string]bool{}, inflight: map[string]int{},
 		gateWait: map[string]gateEntry{}, gateRun: map[string]gateEntry{},
 		byKey: map[string]*op{}, wake: make(chan struct{}, 1), noticed: map[string]time.Time{},
-		since: map[string]time.Time{}, aground: map[string]*agroundRec{},
+		since: map[string]time.Time{}, reseat: map[string]*reseatMark{}, aground: map[string]*agroundRec{},
 	}
 	for _, e := range engines {
 		b.byName[e.Config().Name] = e
@@ -780,6 +781,10 @@ func (b *Broker) comfyBusyLocked(s engine.Status) bool {
 func (b *Broker) busy(e engine.Engine, s engine.Status) (bool, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.busyLocked(e, s)
+}
+
+func (b *Broker) busyLocked(e engine.Engine, s engine.Status) (bool, string) {
 	name := e.Config().Name
 	if n := b.inflight[name]; n > 0 {
 		return true, fmt.Sprintf("%d request(s) through the gateway", n)
@@ -1196,8 +1201,10 @@ func (b *Broker) reconcile(now time.Time) {
 	}
 
 	// Loads that happened outside baton: the newest wins, the rest release.
+	// One fitted before they had let go is loaded again once it is done.
 	if !busyOp {
 		b.claimLocked()
+		b.reseatLocked()
 	}
 
 	if b.mode != Normal || !b.guestSince.IsZero() || busyOp || len(b.gateRun) > 0 || len(b.gateWait) > 0 || b.comfyIdle.IsZero() {

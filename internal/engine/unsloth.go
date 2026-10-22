@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -26,15 +27,123 @@ import (
 // cannot load the model back.
 type unsloth struct {
 	base
-	smu     sync.Mutex
-	loaded  []string       // identifiers loaded at last probe
-	current map[string]any // last status of a loaded model, for restoring it
+	smu       sync.Mutex
+	loaded    []string       // identifiers loaded at last probe
+	current   map[string]any // last status of a loaded model, for restoring it
+	known     map[int]int64  // model servers Studio has reported, PID -> start
+	placedFor string         // the model placedAt belongs to
+	placedAt  time.Time      // when Studio fitted it to the free memory
 }
 
 func newUnsloth(c config.Engine, env *Env) *unsloth {
-	u := &unsloth{base: base{cfg: c, env: env}}
+	u := &unsloth{base: base{cfg: c, env: env}, known: map[int]int64{}}
 	u.current = u.readSaved()
 	return u
+}
+
+// cmdLine reads a process's command line; tests replace it.
+var cmdLine = win.CommandLine
+
+var (
+	aliasArg   = regexp.MustCompile(`(?:^|\s)--alias(?:=|\s+)("[^"]*"|\S+)`)
+	keyFileArg = regexp.MustCompile(`(?:^|\s)--api-key-file(?:=|\s+)("[^"]*"|\S+)`)
+	keyArg     = regexp.MustCompile(`(?:^|\s)--api-key(?:=|\s+)("[^"]*"|\S+)`)
+)
+
+// modelServer is a llama-server Studio runs a chat model in, and the model.
+type modelServer struct {
+	proc    win.Proc
+	model   string
+	key     string // its API key, given on the command line
+	keyFile string // or the file Studio wrote it to
+}
+
+func (s modelServer) apiKey() string {
+	if s.key != "" {
+		return s.key
+	}
+	return readSecretFile(s.keyFile)
+}
+
+// modelServers finds the llama-servers among procs that serve a chat model.
+// Studio starts that one with --alias (the model's public id); the others it
+// runs (RAG embeddings, the FLUX prompt upsampler, speech) have none.
+func modelServers(procs []win.Proc) []modelServer {
+	var out []modelServer
+	for _, p := range procs {
+		if !strings.HasPrefix(strings.ToLower(p.Name), "llama-server") {
+			continue
+		}
+		line, err := cmdLine(p.PID, p.Start)
+		if err != nil {
+			continue
+		}
+		m := aliasArg.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		s := modelServer{proc: p, model: strings.Trim(m[1], `"`)}
+		if k := keyFileArg.FindStringSubmatch(line); k != nil {
+			s.keyFile = strings.Trim(k[1], `"`)
+		} else if k := keyArg.FindStringSubmatch(line); k != nil {
+			s.key = strings.Trim(k[1], `"`)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// place returns when Studio fitted model to the cards. It measures the free
+// memory just before it starts the model's first llama-server and a retry
+// after a crash keeps that plan, so this is the earliest server start seen
+// while model stays the one loading or loaded.
+func (u *unsloth) place(model string, servers []modelServer) time.Time {
+	u.smu.Lock()
+	defer u.smu.Unlock()
+	if !strings.EqualFold(model, u.placedFor) {
+		u.placedFor, u.placedAt = model, time.Time{}
+	}
+	if model == "" {
+		return time.Time{}
+	}
+	for _, s := range servers {
+		// The alias is the id Studio reports; one server is the model's anyway.
+		if len(servers) > 1 && !strings.EqualFold(s.model, model) {
+			continue
+		}
+		if t := fileTime(s.proc.Start); !t.IsZero() && (u.placedAt.IsZero() || t.Before(u.placedAt)) {
+			u.placedAt = t
+		}
+	}
+	return u.placedAt
+}
+
+// unregistered returns the models of servers Studio has not reported while
+// it reports nothing loaded or loading: loads its model auto-switch (Settings
+// > API) started for an OpenAI request, which skip the registry its status
+// reads. While it reports a model, its servers are noted as known, so one
+// that is shutting down after an unload never reads as a new load.
+func (u *unsloth) unregistered(servers []modelServer, reported bool) []string {
+	u.smu.Lock()
+	defer u.smu.Unlock()
+	alive := map[int]bool{}
+	var out []string
+	for _, s := range servers {
+		alive[s.proc.PID] = true
+		start, ok := u.known[s.proc.PID]
+		switch {
+		case reported:
+			u.known[s.proc.PID] = s.proc.Start
+		case !ok || start != s.proc.Start:
+			out = append(out, s.model)
+		}
+	}
+	for pid := range u.known {
+		if !alive[pid] {
+			delete(u.known, pid)
+		}
+	}
+	return out
 }
 
 func (u *unsloth) IsLLM() bool { return true }
@@ -158,13 +267,30 @@ func (u *unsloth) Probe(ctx context.Context, snap *telemetry.Snapshot) Status {
 		return st
 	}
 	loaded, loading := ids(m["loaded"]), ids(m["loading"])
+	reported := len(loaded) > 0 || len(loading) > 0
+	servers := modelServers(st.procs)
+	auto := u.unregistered(servers, reported)
+	if !reported {
+		loading = auto
+	}
 	st.Loaded, st.Loading = len(loaded) > 0, len(loading) > 0
 	st.Model = str(m, "active_model")
 	if st.Model == "" && len(loaded) > 0 {
 		st.Model = loaded[0]
 	}
+	var fitting string
+	switch {
+	case st.Loaded:
+		fitting = st.Model
+	case st.Loading:
+		fitting = loading[0]
+	}
+	st.Placed = u.place(fitting, servers)
 	if st.Loading && !st.Loaded {
 		st.Detail = "loading " + strings.Join(loading, ", ")
+		if !reported {
+			st.Detail += " for an API request (Studio's model auto-switch)"
+		}
 	}
 	if ctx := m["context_length"]; ctx != nil {
 		st.Extra = map[string]any{"context": ctx}
@@ -176,18 +302,22 @@ func (u *unsloth) Probe(ctx context.Context, snap *telemetry.Snapshot) Status {
 	}
 	u.smu.Unlock()
 
-	var runs any
-	if err := doJSON(pctx, "GET", u.cfg.URL+"/api/inference/chat-runs/active", u.hdr(), nil, &runs); err == nil {
-		if n := countActive(runs); n > 0 {
-			st.Busy, st.BusyWhy = true, fmt.Sprintf("%d chat run(s) generating", n)
-		}
-	}
+	// Every request, from Studio's chat or its OpenAI API, runs in a slot.
 	if st.Loaded {
-		if sl := slotsOf(pctx, snap, st, portOf(u.cfg.URL)); len(sl) > 0 {
+		if sl := slotsOf(pctx, snap, servers); len(sl) > 0 {
 			if st.Extra == nil {
 				st.Extra = map[string]any{}
 			}
 			st.Extra["slots"] = sl
+			n := 0
+			for _, s := range sl {
+				if s.Busy {
+					n++
+				}
+			}
+			if n > 0 {
+				st.Busy, st.BusyWhy = true, fmt.Sprintf("%d request(s) generating", n)
+			}
 		}
 	}
 	return st
@@ -202,22 +332,24 @@ type Slot struct {
 	Busy   bool `json:"busy"`
 }
 
-// slotsOf reads /slots from a llama-server among the engine's processes
-// (Studio runs GGUF models in one), when it listens on loopback and answers
-// without a key. Anything else is no slot data, not an error.
-func slotsOf(ctx context.Context, snap *telemetry.Snapshot, st Status, skip int) []Slot {
-	llama := map[int]bool{}
-	for _, p := range st.procs {
-		if strings.HasPrefix(strings.ToLower(p.Name), "llama-server") {
-			llama[p.PID] = true
+// slotsOf reads /slots from the llama-server Studio runs its model in. It
+// listens on loopback and wants the API key Studio gave it on its command
+// line. Anything unreadable is no slot data, not an error.
+func slotsOf(ctx context.Context, snap *telemetry.Snapshot, servers []modelServer) []Slot {
+	for _, srv := range servers {
+		port := 0
+		for p, pid := range snap.Listeners {
+			if pid == srv.proc.PID {
+				port = p
+				break
+			}
 		}
-	}
-	if len(llama) == 0 {
-		return nil
-	}
-	for port, pid := range snap.Listeners {
-		if !llama[pid] || port == skip {
+		if port == 0 {
 			continue
+		}
+		hdr := http.Header{}
+		if k := srv.apiKey(); k != "" {
+			hdr.Set("Authorization", "Bearer "+k)
 		}
 		var raw []struct {
 			ID           int  `json:"id"`
@@ -228,7 +360,7 @@ func slotsOf(ctx context.Context, snap *telemetry.Snapshot, st Status, skip int)
 			NCache       int  `json:"n_prompt_tokens_cache"`
 		}
 		sctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
-		err := doJSON(sctx, "GET", fmt.Sprintf("http://127.0.0.1:%d/slots", port), nil, nil, &raw)
+		err := doJSON(sctx, "GET", fmt.Sprintf("http://127.0.0.1:%d/slots", port), hdr, nil, &raw)
 		cancel()
 		if err != nil || len(raw) == 0 {
 			continue
@@ -247,20 +379,6 @@ func slotsOf(ctx context.Context, snap *telemetry.Snapshot, st Status, skip int)
 		return out
 	}
 	return nil
-}
-
-func countActive(v any) int {
-	switch x := v.(type) {
-	case []any:
-		return len(x)
-	case map[string]any:
-		for _, k := range []string{"runs", "active", "items", "data"} {
-			if arr, ok := x[k].([]any); ok {
-				return len(arr)
-			}
-		}
-	}
-	return 0
 }
 
 func (u *unsloth) Release(ctx context.Context, mode string, st Status) error {
@@ -385,6 +503,14 @@ func (u *unsloth) loadRequest(model string) (map[string]any, string) {
 	copyIf("chat_template_override", "chat_template_override")
 	copyIf("disable_vision", "disable_vision")
 	copyIf("engine", "engine")
+	copyIf("load_mode", "requested_load_mode")
+	copyIf("n_batch", "requested_n_batch")
+	copyIf("n_ubatch", "requested_n_ubatch")
+	copyIf("ctx_checkpoints", "requested_ctx_checkpoints")
+	copyIf("cache_ram", "requested_cache_ram")
+	copyIf("spec_draft_cache_type", "requested_spec_draft_cache_type")
+	copyIf("reasoning_budget", "requested_reasoning_budget")
+	copyIf("reasoning_budget_message", "requested_reasoning_budget_message")
 	if str(cur, "gpu_memory_mode") == "manual" {
 		copyIf("gpu_layers", "gpu_layers")
 	}

@@ -181,6 +181,7 @@ func (b *Broker) claimLocked() {
 	b.ev.Infof("claim", wname, "%s %s outside baton; releasing %s", wname, what, strings.Join(names, ", "))
 	w := winner.e
 	go b.submit("claim:"+wname, wname+" claimed the GPUs", false, func(ctx context.Context) error {
+		stuck := false
 		for _, v := range victims {
 			if err := b.drain(ctx, v, b.cfg.Policy.SwitchDrain.Duration, false); err != nil {
 				return err
@@ -193,6 +194,7 @@ func (b *Broker) claimLocked() {
 				if !errors.As(err, &ag) {
 					return err
 				}
+				stuck = true
 			}
 			if w.Config().Kind == "comfyui" && v.IsLLM() {
 				b.mu.Lock()
@@ -202,6 +204,9 @@ func (b *Broker) claimLocked() {
 		}
 		b.mu.Lock()
 		b.holder = wname
+		if !stuck {
+			b.reseat[wname] = &reseatMark{freed: time.Now(), from: strings.Join(names, ", ")}
+		}
 		b.mu.Unlock()
 		return b.settled(nil)
 	})

@@ -18,16 +18,18 @@ import (
 
 // fake is an engine whose state the test controls.
 type fake struct {
-	cfg   config.Engine
-	llm   bool
-	mu    sync.Mutex
-	up    bool
-	load  bool
-	busy  bool
-	vram  int
-	stuck bool // a release short of "stop" leaves its VRAM in place
-	disk  bool // keeps a disk KV cache: FlushKV waits
-	log   *actionLog
+	cfg    config.Engine
+	llm    bool
+	mu     sync.Mutex
+	up     bool
+	load   bool
+	busy   bool
+	ldng   bool      // loading, nothing allocated yet
+	placed time.Time // when its load was fitted to the free memory
+	vram   int
+	stuck  bool // a release short of "stop" leaves its VRAM in place
+	disk   bool // keeps a disk KV cache: FlushKV waits
+	log    *actionLog
 }
 
 func (f *fake) FlushKV(_ context.Context, mode string, _ engine.Status, max time.Duration, _ func(string)) (engine.FlushResult, bool) {
@@ -70,12 +72,12 @@ func (f *fake) Probe(context.Context, *telemetry.Snapshot) engine.Status {
 	for _, g := range f.cfg.GPUs {
 		v[g] = f.vram
 	}
-	return engine.Status{Name: f.cfg.Name, Kind: f.cfg.Kind, GPUs: f.cfg.GPUs, Up: f.up, Loaded: f.load, Busy: f.busy, BusyWhy: "job", VRAMMiB: v, CanStart: true}
+	return engine.Status{Name: f.cfg.Name, Kind: f.cfg.Kind, GPUs: f.cfg.GPUs, Up: f.up, Loaded: f.load, Loading: f.ldng, Busy: f.busy, BusyWhy: "job", VRAMMiB: v, CanStart: true, Placed: f.placed}
 }
 
 func (f *fake) Release(_ context.Context, mode string, _ engine.Status) error {
 	f.mu.Lock()
-	f.load, f.busy = false, false
+	f.load, f.busy, f.ldng, f.placed = false, false, false, time.Time{}
 	if !f.stuck || mode == "stop" {
 		f.vram = 0
 	}
@@ -91,7 +93,7 @@ func (f *fake) Acquire(context.Context, string, func(string)) error {
 	f.mu.Lock()
 	f.up = true
 	if f.llm {
-		f.load, f.vram = true, 9000
+		f.load, f.vram, f.placed = true, 9000, time.Now()
 	}
 	f.mu.Unlock()
 	f.log.add("acquire " + f.cfg.Name)
@@ -379,6 +381,98 @@ func TestLoadOutsideBatonReleasesHolder(t *testing.T) {
 	}
 	if h := r.b.View(0).Holder; h != "unsloth" {
 		t.Fatalf("holder = %q, want unsloth", h)
+	}
+}
+
+// Hermes asks Unsloth Studio for a model and Studio starts loading it: Tabby
+// is released while the load runs, before Studio has allocated anything.
+func TestLoadStartingOutsideBatonReleasesHolder(t *testing.T) {
+	r := newRig(t)
+	if err := r.b.Activate(r.ctx, "tabby", "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	r.unsloth.set(func(f *fake) { f.up, f.ldng = true, true })
+	r.settle(t)
+	r.settle(t)
+	if got, want := r.log.String(), "acquire tabby, release tabby stop"; got != want {
+		t.Fatalf("actions = %q, want %q", got, want)
+	}
+	if h := r.b.View(0).Holder; h != "unsloth" {
+		t.Fatalf("holder = %q, want unsloth", h)
+	}
+}
+
+// waitFor ticks until the actions include s.
+func (r *rig) waitFor(t *testing.T, s string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(r.log.String(), s) {
+		if time.Now().After(deadline) {
+			t.Fatalf("never saw %q; actions = %q", s, r.log.String())
+		}
+		r.settle(t)
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Your case: Gemma picked in Unsloth Studio while Tabby holds the cards.
+// Studio fitted it around Tabby (split over both cards), so once it is loaded
+// and nothing is generating it is loaded again on the freed cards. Not while
+// the request that loaded it is still running, and only once.
+func TestLoadFittedAroundHolderIsLoadedAgain(t *testing.T) {
+	r := newRig(t)
+	if err := r.b.Activate(r.ctx, "tabby", "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	r.unsloth.set(func(f *fake) { f.up, f.ldng, f.placed = true, true, time.Now() })
+	r.settle(t)
+	r.settle(t)
+	if got, want := r.log.String(), "acquire tabby, release tabby stop"; got != want {
+		t.Fatalf("claim: actions = %q, want %q", got, want)
+	}
+	r.unsloth.set(func(f *fake) { f.ldng, f.load, f.vram, f.busy = false, true, 7000, true })
+	for range 5 {
+		r.settle(t)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, want := r.log.String(), "acquire tabby, release tabby stop"; got != want {
+		t.Fatalf("reloaded while generating: actions = %q, want %q", got, want)
+	}
+	r.unsloth.set(func(f *fake) { f.busy = false })
+	r.waitFor(t, "acquire unsloth")
+	for range 5 {
+		r.settle(t)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, want := r.log.String(), "acquire tabby, release tabby stop, release unsloth unload, acquire unsloth"; got != want {
+		t.Fatalf("actions = %q, want %q", got, want)
+	}
+	if h := r.b.View(0).Holder; h != "unsloth" {
+		t.Fatalf("holder = %q, want unsloth", h)
+	}
+}
+
+// A load Studio had not fitted yet when Tabby let go (still checking the
+// file) was fitted to the free cards: it stays as it is.
+func TestLoadFittedAfterRoomWasMadeStays(t *testing.T) {
+	r := newRig(t)
+	if err := r.b.Activate(r.ctx, "tabby", "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	r.unsloth.set(func(f *fake) { f.up, f.ldng = true, true })
+	r.settle(t)
+	r.settle(t)
+	time.Sleep(20 * time.Millisecond)
+	r.unsloth.set(func(f *fake) { f.ldng, f.load, f.vram, f.placed = false, true, 7000, time.Now() })
+	for range 5 {
+		r.settle(t)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, want := r.log.String(), "acquire tabby, release tabby stop"; got != want {
+		t.Fatalf("actions = %q, want %q", got, want)
 	}
 }
 
