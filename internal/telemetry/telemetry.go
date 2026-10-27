@@ -28,7 +28,8 @@ type Holder struct {
 
 type GPU struct {
 	win.GPUInfo
-	Holders []Holder `json:"holders"`
+	Holders []Holder       `json:"holders"`
+	Stack   map[string]int `json:"stack,omitempty"` // MiB by holder, bounded by MemUsed; the broker's view fills it
 }
 
 type Snapshot struct {

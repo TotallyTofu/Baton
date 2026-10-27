@@ -198,6 +198,7 @@ func (b *Broker) View(eventsSince int64) View {
 				}
 				cp.Holders[i] = h
 			}
+			cp.Stack = cardStack(g, tag)
 			v.GPUs = append(v.GPUs, cp)
 		}
 	}

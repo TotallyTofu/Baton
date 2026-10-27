@@ -186,16 +186,13 @@ function holderWord(h) {
 function renderGPUs(v) {
   const html = (v.gpus || []).map(g => {
     const total = g.mem_total / 1048576, used = g.mem_used / 1048576, free = g.mem_free / 1048576;
-    const groups = {};
-    let attributed = 0;
-    for (const h of g.holders || []) {
-      const key = h.tag || 'apps';
-      groups[key] = (groups[key] || 0) + h.mib;
-      attributed += h.mib;
-    }
+    // The stack stops at what the driver reports in use (Windows' counters
+    // can read past it); the holder list below keeps each process's reading.
+    const groups = {...(g.stack || {})};
+    const un = groups.driver || 0;
+    delete groups.driver;
     const order = tideOrder(Object.keys(groups));
     let segs = order.map(k => `<span title="${esc(labelOf(k))}: ${gib(groups[k])} GiB" style="width:${groups[k] / total * 100}%;background:${colorOf(k)}"></span>`).join('');
-    const un = Math.max(0, used - attributed);
     if (un > 64) segs += `<span class="hatch" title="driver / unattributed: ${gib(un)} GiB" style="width:${un / total * 100}%"></span>`;
     const enc = (g.encoders || []).length ? `<span class="tag-chip enc">NVENC ×${g.encoders.length}</span>` : '';
     const holder = (v.engines || []).find(e => e.holder && (e.vram_mib || {})[g.index] > 0);

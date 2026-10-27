@@ -10,6 +10,7 @@ import (
 
 	"baton/internal/detect"
 	"baton/internal/harbor"
+	"baton/internal/telemetry"
 )
 
 // What the dashboard's harbor and request pages read: the history the broker
@@ -42,27 +43,10 @@ func (b *Broker) recordLocked(now time.Time) {
 	tag := b.pidTagsLocked()
 	var levels []harbor.Level
 	for _, g := range b.snap.GPUs {
-		l := harbor.Level{
+		levels = append(levels, harbor.Level{
 			Key: "gpu" + strconv.Itoa(g.Index), Name: strings.TrimPrefix(g.Name, "NVIDIA GeForce "),
-			Total: int(g.MemTotal >> 20), Used: int(g.MemUsed >> 20), By: map[string]int{},
-		}
-		seen := 0
-		for _, h := range g.Holders {
-			k := tag[h.PID]
-			switch {
-			case k != "":
-			case systemExe[strings.ToLower(h.Name)]:
-				k = "system"
-			default:
-				k = "apps"
-			}
-			l.By[k] += h.MiB
-			seen += h.MiB
-		}
-		if rest := l.Used - seen; rest > 0 {
-			l.By["driver"] = rest // the driver and what no process owns
-		}
-		levels = append(levels, l)
+			Total: int(g.MemTotal >> 20), Used: int(g.MemUsed >> 20), By: cardStack(g, tag),
+		})
 	}
 	if m := b.snap.Mem; m.Total > 0 {
 		l := harbor.Level{Key: "ram", Name: "System RAM", Total: int(m.Total >> 20), Used: int(m.Used >> 20), By: map[string]int{}}
@@ -102,6 +86,54 @@ func (b *Broker) recordLocked(now time.Time) {
 		occ = append(occ, harbor.Occupant{Kind: "hold", Owner: "hold", Label: b.manual.Reason})
 	}
 	b.rec.Occupants(now, occ)
+}
+
+// cardStack is a card's memory by holder, as the tide and the machines panel
+// stack it: an engine by name, a game, stream or guest by kind, Windows' own
+// processes as system, the rest as apps, and what no process owns as driver.
+// Windows' per-process counter reads a committed reservation, which can add
+// up past what the driver reports in use (Berth #103; dwm.exe has read 11 to
+// 14 GiB on a 16 GiB card, Berth #149). The stack stops at the driver's
+// figure: Windows' share gives way first, then the apps', then the rest in
+// proportion. The per-process lists keep the raw readings.
+func cardStack(g telemetry.GPU, tag map[int]string) map[string]int {
+	by := map[string]int{}
+	seen := 0
+	for _, h := range g.Holders {
+		k := tag[h.PID]
+		switch {
+		case k != "":
+		case systemExe[strings.ToLower(h.Name)]:
+			k = "system"
+		default:
+			k = "apps"
+		}
+		by[k] += h.MiB
+		seen += h.MiB
+	}
+	used := int(g.MemUsed >> 20)
+	over := seen - used
+	switch {
+	case used <= 0: // no reading from the driver to bound by
+	case over < 0:
+		by["driver"] = -over
+	case over > 0:
+		for _, k := range []string{"system", "apps"} {
+			cut := min(over, by[k])
+			by[k] -= cut
+			over -= cut
+			if by[k] == 0 {
+				delete(by, k)
+			}
+		}
+		if over > 0 {
+			total := used + over
+			for k, v := range by {
+				by[k] = v * used / total
+			}
+		}
+	}
+	return by
 }
 
 // hitLabel names a detected game, stream or guest: a game by its title, a

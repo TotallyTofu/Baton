@@ -2,6 +2,7 @@ package broker
 
 import (
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -133,5 +134,54 @@ func TestParseRange(t *testing.T) {
 	}
 	if rangeName(7*24*time.Hour) != "7d" || rangeName(24*time.Hour) != "24h" || rangeName(time.Hour) != "1h" {
 		t.Error("rangeName")
+	}
+}
+
+// A card's stack stops at what the driver reports in use: Windows' counters
+// read committed reservations, which can add up past it (Berth #103, #149).
+func TestCardStackBoundedByDriver(t *testing.T) {
+	card := func(usedMiB int, hs ...telemetry.Holder) telemetry.GPU {
+		g := telemetry.GPU{Holders: hs}
+		g.MemTotal, g.MemUsed = 16303<<20, uint64(usedMiB)<<20
+		return g
+	}
+	h := func(pid int, name string, mib int) telemetry.Holder {
+		return telemetry.Holder{PID: pid, Name: name, MiB: mib}
+	}
+	tag := map[int]string{1: "tabby", 2: "comfyui"}
+	cases := []struct {
+		name string
+		g    telemetry.GPU
+		want map[string]int
+	}{
+		{"under: the rest is the driver's",
+			card(12000, h(1, "python.exe", 9000), h(10, "dwm.exe", 800), h(11, "chrome.exe", 200)),
+			map[string]int{"tabby": 9000, "system": 800, "apps": 200, "driver": 2000}},
+		{"this PC's 5070 Ti, 2026-10-27: Windows' share gives way",
+			card(14438, h(1, "python.exe", 12726), h(10, "dwm.exe", 1215), h(12, "explorer.exe", 188), h(13, "csrss.exe", 93),
+				h(11, "steamwebhelper.exe", 188), h(14, "msedgewebview2.exe", 84)),
+			map[string]int{"tabby": 12726, "system": 1440, "apps": 272}},
+		{"dwm.exe reading its reservation (Berth #149)",
+			card(15500, h(1, "python.exe", 12000), h(10, "dwm.exe", 13000)),
+			map[string]int{"tabby": 12000, "system": 3500}},
+		{"over past Windows and the apps: the rest in proportion",
+			card(15000, h(1, "python.exe", 12000), h(2, "python.exe", 6000), h(10, "dwm.exe", 100)),
+			map[string]int{"tabby": 10000, "comfyui": 5000}},
+		{"no driver reading: nothing to bound by",
+			card(0, h(1, "python.exe", 9000), h(11, "chrome.exe", 200)),
+			map[string]int{"tabby": 9000, "apps": 200}},
+	}
+	for _, c := range cases {
+		got := cardStack(c.g, tag)
+		if !maps.Equal(got, c.want) {
+			t.Errorf("%s: stack = %v, want %v", c.name, got, c.want)
+		}
+		sum := 0
+		for _, v := range got {
+			sum += v
+		}
+		if used := int(c.g.MemUsed >> 20); used > 0 && sum != used {
+			t.Errorf("%s: stack adds up to %d MiB, the driver reports %d", c.name, sum, used)
+		}
 	}
 }
