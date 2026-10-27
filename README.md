@@ -410,6 +410,18 @@ RTX 5070 Ti and an RTX 3060 (driver 617), running TabbyAPI (ExLlamaV3),
 Unsloth Studio, Strata 0.1.47 (app 0.2.2), ComfyUI Desktop,
 Steam/Epic/standalone games and Apollo streaming. Linux is not supported. Issues and pull requests are welcome.
 
+## Development
+
+```powershell
+.\scripts\check.ps1                   # gofmt, vet, build, every test (fresh, random order), the dashboard's scripts
+git config core.hooksPath .githooks   # once per clone: the same checks before every commit
+```
+
+CI runs `scripts\check.ps1` on Windows for every push and pull request. The
+broker and gateway tests describe their own cards instead of reading this
+PC's, so they pass or fail the same whatever is loaded; the tests that read
+an NVIDIA card or TabbyAPI's own log skip on a machine without one.
+
 ## Uninstall
 
 `baton autostart off`, `baton stop`, delete the gate node from ComfyUI's

@@ -75,6 +75,9 @@ func long(t *testing.T, p string) string {
 }
 
 func TestProbeLive(t *testing.T) {
+	if err := nvmlDLL.Load(); err != nil {
+		t.Skipf("no NVIDIA driver on this machine (a CI runner): %v", err)
+	}
 	gs, err := GPUs()
 	if err != nil {
 		t.Fatal(err)

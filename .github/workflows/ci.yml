@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    # Baton is Windows only. The runner has no NVIDIA card: the tests that
+    # read a real one skip, the rest run on described cards.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Check
+        shell: pwsh
+        run: ./scripts/check.ps1
