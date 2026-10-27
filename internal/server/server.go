@@ -211,6 +211,7 @@ func (s *Server) engineAction(w http.ResponseWriter, r *http.Request, rest strin
 	}
 	var in struct {
 		Model string `json:"model"`
+		PID   int    `json:"pid"` // room: the engine's server that asks
 	}
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	switch action {
@@ -218,6 +219,8 @@ func (s *Server) engineAction(w http.ResponseWriter, r *http.Request, rest strin
 		s.run(w, r, "switch to "+name, func(ctx context.Context) error {
 			return s.b.Activate(ctx, name, in.Model, "requested from "+caller(r))
 		})
+	case "room":
+		s.run(w, r, "make room for "+name, func(ctx context.Context) error { return s.b.MakeRoom(ctx, name, in.PID) })
 	case "release":
 		s.run(w, r, "release "+name, func(ctx context.Context) error { return s.b.ReleaseEngine(ctx, name) })
 	case "reclaim":

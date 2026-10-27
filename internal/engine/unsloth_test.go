@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"baton/internal/config"
+	"baton/internal/harbor"
 	"baton/internal/telemetry"
 	"baton/internal/win"
 )
@@ -140,5 +141,72 @@ func TestUnslothLoadRequestKeepsSettings(t *testing.T) {
 	}
 	if id != "unsloth/gemma-4-12B-it-qat-GGUF" || !reflect.DeepEqual(req, want) {
 		t.Fatalf("load request for %q:\n got %v\nwant %v", id, req, want)
+	}
+}
+
+// Your case: Hermes calls Studio straight, so the gateway never sees its
+// requests; Studio's API monitor lists them. Its Qwen3.8 rows are requests it
+// passed on to TabbyAPI, which TabbyAPI's log counts already.
+func TestUnslothRecordsMonitor(t *testing.T) {
+	var mu sync.Mutex
+	monitor := `{"logging_enabled":true,"entries":[
+	 {"id":"apireq_run","kind":"request","endpoint":"/v1/chat/completions","model":"unsloth/Muse-Glimmer-30B-GGUF","status":"running","started_at":1792910300.0,"finished_at":null},
+	 {"id":"apireq_c124","kind":"request","endpoint":"/v1/chat/completions","model":"unsloth/Muse-Glimmer-30B-GGUF","status":"completed","started_at":1792910122.2,"finished_at":1792910213.4,"duration_ms":91186,"context_length":131072,"prompt_tokens":10334,"completion_tokens":1897,"ttft_ms":3811,"tok_per_sec":34.11,"prompt_tok_per_sec":70.95,"prompt_progress":{"total":10334,"processed":10334,"cached":10304}},
+	 {"id":"apievt_75b0","kind":"lifecycle","endpoint":"model.load","model":"unsloth/Muse-Glimmer-30B-GGUF:UD-Q4_K_XL","status":"completed","finished_at":1792910106.1},
+	 {"id":"apireq_gem","kind":"request","endpoint":"/v1/chat/completions","model":"unsloth/gemma-4-12B-it-qat-GGUF","status":"cancelled","finished_at":1792909600.0,"prompt_tokens":120},
+	 {"id":"apievt_gem","kind":"lifecycle","endpoint":"model.load","model":"unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL","status":"completed","finished_at":1792909590.0},
+	 {"id":"apireq_7ec7","kind":"request","endpoint":"/v1/chat/completions","model":"Qwen3.8-27B-exl3","status":"completed","finished_at":1792909549.2,"ttft_ms":703,"tok_per_sec":54.7}
+	]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/health":
+			fmt.Fprint(w, `{"status":"healthy"}`)
+		case "/api/inference/status":
+			fmt.Fprint(w, `{"loaded":["unsloth/Muse-Glimmer-30B-GGUF"],"loading":[],"active_model":"unsloth/Muse-Glimmer-30B-GGUF"}`)
+		case "/api/inference/monitor":
+			mu.Lock()
+			fmt.Fprint(w, monitor)
+			mu.Unlock()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var got []harbor.Request
+	t.Setenv("BATON_TEST_UNSLOTH_KEY", "k")
+	u := newUnsloth(config.Engine{Name: "unsloth", Kind: "unsloth", URL: srv.URL, APIKeyEnv: "BATON_TEST_UNSLOTH_KEY"},
+		&Env{StateDir: t.TempDir(), Record: func(q harbor.Request) { got = append(got, q) }})
+	snap := &telemetry.Snapshot{Tree: win.NewTree(nil), Listeners: map[int]int{}}
+
+	if st := u.Probe(context.Background(), snap); !st.Metered {
+		t.Fatalf("monitor answered, but the status is not metered: %+v", st)
+	}
+	if len(got) != 2 {
+		t.Fatalf("recorded %d requests, want Muse's and gemma's (not the running one, not TabbyAPI's): %+v", len(got), got)
+	}
+	gem, muse := got[0], got[1] // oldest first
+	if gem.Model != "unsloth/gemma-4-12B-it-qat-GGUF" || gem.Status != 499 || gem.OK() {
+		t.Fatalf("cancelled gemma request: %+v", gem)
+	}
+	want := harbor.Request{Key: "unsloth|apireq_c124", At: unixTime(1792910213.4), Engine: "unsloth", Model: "unsloth/Muse-Glimmer-30B-GGUF",
+		Source: "monitor", Route: "chat/completions", Status: 200, Prompt: 10334, Cached: 10304, Output: 1897,
+		PromptTPS: 70.95, DecodeTPS: 34.11, FirstTok: 3.811, Total: 91.186, Window: 131072}
+	if !reflect.DeepEqual(muse, want) {
+		t.Fatalf("Muse request:\n got %+v\nwant %+v", muse, want)
+	}
+
+	// The next probe sees the same rows: nothing new to record.
+	u.Probe(context.Background(), snap)
+	if len(got) != 2 {
+		t.Fatalf("rows recorded twice: %d records", len(got))
+	}
+
+	// Request logging off in Studio: the gateway counts its requests again.
+	mu.Lock()
+	monitor = `{"logging_enabled":false,"entries":[]}`
+	mu.Unlock()
+	if st := u.Probe(context.Background(), snap); st.Metered {
+		t.Fatal("metered with Studio's request logging off")
 	}
 }

@@ -12,14 +12,26 @@ func TestExampleConfigLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Engines) != 3 {
-		t.Fatalf("engines = %d, want 3", len(c.Engines))
+	if len(c.Engines) != 4 {
+		t.Fatalf("engines = %d, want 4", len(c.Engines))
 	}
-	var comfy Engine
+	var comfy, strata Engine
 	for _, e := range c.Engines {
-		if e.Kind == "comfyui" {
+		switch e.Kind {
+		case "comfyui":
 			comfy = e
+		case "strata":
+			strata = e
 		}
+	}
+	if strata.Release != "unload" || strata.GameRelease != "unload" || strata.Dir == "" {
+		t.Fatalf("strata: release %q game_release %q dir %q", strata.Release, strata.GameRelease, strata.Dir)
+	}
+	// The Strata app starts Strata's servers; baton asks it to load.
+	bad := *c
+	bad.Engines = []Engine{{Name: "s", Kind: "strata", URL: "http://x", GPUs: []int{0}, Start: []string{"x.bat"}}}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "leave start out") {
+		t.Fatalf("a strata start command: %v", err)
 	}
 	appdata := os.Getenv("APPDATA")
 	if appdata == "" || strings.Contains(comfy.DesktopProcsDir, "%") || !strings.HasPrefix(comfy.DesktopProcsDir, appdata) {

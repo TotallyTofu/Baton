@@ -3,7 +3,8 @@
   --text:#d9e3ee;--muted:#8193a8;--faint:#4f6074;
   --cyan:#5cc8e8;--amber:#e3a857;--green:#6fdca4;--magenta:#e879b9;--red:#f47c7c;--violet:#a894f5;--lime:#b5e06a;
   --accent:var(--cyan);--ok:var(--green);--warn:var(--amber);--err:var(--red);
-  --c-tabby:#4fc7d9;--c-unsloth:#a9dc6e;--c-comfyui:#a894f5;--c-game:#eea150;--c-stream:#e879b9;--c-system:#4c5d72;--c-other:#7d8ea3;--c-hold:#eea150;--c-guest:#7aa2f7;
+  --c-tabby:#4fc7d9;--c-unsloth:#a9dc6e;--c-strata:#e3cf62;--c-comfyui:#a894f5;--c-game:#eea150;--c-stream:#e879b9;--c-system:#4c5d72;--c-other:#7d8ea3;--c-hold:#eea150;--c-guest:#7aa2f7;
+  --c-tabby-2:#e9a27c;--c-tabby-3:#b48cf2;--c-unsloth-2:#7b93f6;--c-unsloth-3:#f08cc0;--c-strata-2:#f47f52;--c-strata-3:#b48cf2;
   --mono:ui-monospace,"Cascadia Mono","Cascadia Code","SF Mono",Consolas,"Liberation Mono",monospace;
   --sans:system-ui,-apple-system,"Segoe UI Variable Text","Segoe UI",sans-serif;
   --glow:0 0 0 1px rgba(92,200,232,.06),0 12px 30px -18px rgba(0,0,0,.8);
@@ -13,7 +14,8 @@
   --bg:#eef2f6;--bg2:#e6ebf1;--panel:#fbfcfd;--panel2:#f1f4f8;--inset:#f5f7fa;--line:#d8e0e9;--line2:#c6d2de;
   --text:#14202e;--muted:#56677b;--faint:#94a3b4;
   --cyan:#1f8fb3;--amber:#b4701c;--green:#1f9a63;--magenta:#c0397f;--red:#cc3a3a;--violet:#6c55d6;--lime:#5f9a1c;
-  --c-tabby:#1d9db0;--c-unsloth:#69a32a;--c-comfyui:#7b62e0;--c-game:#d07a1e;--c-stream:#c8478e;--c-system:#8d9cad;--c-other:#a3b0bf;--c-hold:#d07a1e;--c-guest:#3d6fd6;
+  --c-tabby:#1d9db0;--c-unsloth:#69a32a;--c-strata:#9c8714;--c-comfyui:#7b62e0;--c-game:#d07a1e;--c-stream:#c8478e;--c-system:#8d9cad;--c-other:#a3b0bf;--c-hold:#d07a1e;--c-guest:#3d6fd6;
+  --c-tabby-2:#b86f3d;--c-tabby-3:#8a5fd6;--c-unsloth-2:#3f62d9;--c-unsloth-3:#c8478e;--c-strata-2:#d4455f;--c-strata-3:#8a5fd6;
   --glow:0 1px 2px rgba(20,32,46,.06);
   color-scheme:light;
 }}
@@ -147,6 +149,8 @@ main{max-width:1240px;margin:0 auto;padding:6px 24px 40px}
 @media (prefers-reduced-motion:reduce){.wave,.reel{animation:none;transition:none}}
 .tl-label{font:11px var(--mono);fill:var(--muted)}
 .tl-label.b{fill:var(--text);font-weight:600}
+.chart.zoom svg{cursor:crosshair;touch-action:pan-y;user-select:none}
+.legend .hint{color:var(--faint);margin-left:auto}
 
 /* --- departures --- */
 .board-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px;background:var(--inset)}
@@ -251,6 +255,9 @@ table.board{width:100%;border-collapse:collapse;font:12px var(--mono)}
 .eng-h .pill{margin-left:auto}
 .st-hold{color:var(--cyan)}.st-load{color:var(--amber)}.st-err{color:var(--red)}.st-up{color:var(--green)}.st-off{color:var(--faint)}
 .eng .model{font:12px var(--mono);color:var(--muted);margin-top:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.eng select.model{width:100%;max-width:100%;color:var(--text);background:var(--panel2);border:1px solid var(--line2);border-radius:6px;padding:5px 8px;cursor:pointer}
+.eng select.model:hover{border-color:var(--faint)}
+.eng select.model:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
 .rates{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:12px 0 4px}
 .rates div span{display:block;font:600 9.5px var(--mono);letter-spacing:.14em;color:var(--faint)}
 .rates div b{font:600 22px var(--mono);font-variant-numeric:tabular-nums}
@@ -421,7 +428,7 @@ button svg{vertical-align:-3px}
   .panel-body{padding:12px}
   .panel-title{order:0}
   .panel-head .fold{order:1;margin-left:auto}
-  .panel-head .range{order:2}
+  .panel-head .range,.panel-head .mini{order:2}
   .panel-meta{order:3;flex-basis:100%;text-align:left;margin-left:0}
   .board .c-tno,.board .c-berth,.board .c-cargo{display:none}
   .board .vessel{max-width:118px;letter-spacing:.06em}

@@ -105,8 +105,9 @@
   <section class="panel" id="sec-tput" aria-label="Throughput">
     <div class="panel-head"><h2 class="panel-title">Throughput</h2>
       <span class="range" id="rRange" role="group" aria-label="Range"><button data-r="24h" aria-pressed="true">24H</button><button data-r="7d" aria-pressed="false">7D</button></span>
+      <button class="mini" id="tputReset" type="button" hidden>Reset zoom</button>
       <span class="panel-meta" id="tputMeta">decode and prefill tokens per second, per request</span></div>
-    <div class="panel-body"><div class="chart" id="tputDecode"></div><div class="chart" id="tputPrompt" style="margin-top:12px"></div><div class="legend" id="tputLegend"></div></div>
+    <div class="panel-body"><div class="chart zoom" id="tputDecode"></div><div class="chart zoom" id="tputPrompt" style="margin-top:12px"></div><div class="legend" id="tputLegend"></div></div>
   </section>
   <section class="panel" id="sec-ledger" aria-label="Token ledger">
     <div class="panel-head"><h2 class="panel-title">Token ledger</h2><span class="panel-meta">generated + fresh + cached, by window</span></div>

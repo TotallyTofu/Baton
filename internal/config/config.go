@@ -121,7 +121,7 @@ type Model struct {
 
 type Engine struct {
 	Name    string `toml:"name"`
-	Kind    string `toml:"kind"` // tabby | unsloth | comfyui
+	Kind    string `toml:"kind"` // tabby | unsloth | strata | comfyui
 	URL     string `toml:"url"`
 	GPUs    []int  `toml:"gpus"`
 	Enabled *bool  `toml:"enabled"`
@@ -140,7 +140,7 @@ type Engine struct {
 
 	// Credentials: never in this file, only where to find them.
 	TokensFile string `toml:"tokens_file"` // tabby: api_tokens.yml
-	APIKeyEnv  string `toml:"api_key_env"` // unsloth: env var holding a Studio API key
+	APIKeyEnv  string `toml:"api_key_env"` // unsloth: env var holding a Studio API key; strata: the Strata app's API key, for url
 	APIKeyFile string `toml:"api_key_file"`
 
 	// Gateway routing.
@@ -264,9 +264,13 @@ func (c *Config) Validate() error {
 		}
 		names[e.Name] = true
 		switch e.Kind {
-		case "tabby", "unsloth", "comfyui":
+		case "tabby", "unsloth", "strata", "comfyui":
 		default:
-			errs = append(errs, fmt.Sprintf("engine %q: kind must be tabby, unsloth or comfyui", e.Name))
+			errs = append(errs, fmt.Sprintf("engine %q: kind must be tabby, unsloth, strata or comfyui", e.Name))
+		}
+		if e.Kind == "strata" && len(e.Start) > 0 {
+			// The Strata app starts its servers: baton asks it to load.
+			errs = append(errs, fmt.Sprintf("engine %q: leave start out; baton loads Strata models through the Strata app", e.Name))
 		}
 		if e.URL == "" {
 			errs = append(errs, fmt.Sprintf("engine %q: url is required", e.Name))
@@ -278,7 +282,7 @@ func (c *Config) Validate() error {
 			e.ReadyTimeout = D(10 * time.Minute)
 		}
 		if e.Release == "" {
-			e.Release = map[string]string{"tabby": "stop", "unsloth": "unload", "comfyui": "free"}[e.Kind]
+			e.Release = map[string]string{"tabby": "stop", "unsloth": "unload", "strata": "unload", "comfyui": "free"}[e.Kind]
 		}
 		if e.GameRelease == "" {
 			e.GameRelease = e.Release

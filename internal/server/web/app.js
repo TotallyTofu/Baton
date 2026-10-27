@@ -12,7 +12,7 @@ const tok = n => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M' : n >= 1e3
 const clock = t => new Date(t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false});
 const store = {get(k, d) { try { const v = localStorage.getItem('baton.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem('baton.' + k, JSON.stringify(v)); } catch (e) {} }};
 
-const KIND_COLOR = {tabby: 'var(--c-tabby)', unsloth: 'var(--c-unsloth)', comfyui: 'var(--c-comfyui)'};
+const KIND_COLOR = {tabby: 'var(--c-tabby)', unsloth: 'var(--c-unsloth)', strata: 'var(--c-strata)', comfyui: 'var(--c-comfyui)'};
 const FIXED_COLOR = {game: 'var(--c-game)', stream: 'var(--c-stream)', guest: 'var(--c-guest)', hold: 'var(--c-hold)', system: 'var(--c-system)', apps: 'var(--c-other)', driver: 'var(--faint)', other: 'var(--c-system)'};
 const MODES = {normal: ['Normal', 'var(--green)'], stream: ['Streaming', 'var(--c-stream)'], game: ['Game', 'var(--c-game)'], hold: ['Hold', 'var(--c-hold)']};
 let view = null, kinds = {}, models = [], lastModels = 0, evSeq = 0, evList = [];
@@ -166,8 +166,26 @@ function diskLine(dk) {
     + (dk.note ? `<div class="sub warn">${esc(dk.note)}</div>` : '');
 }
 
-function renderEngines(v) {
+// The model picked in an engine's menu (Strata's installed models) and not
+// loaded yet: Load brings it up.
+const picked = {};
+function modelMenu(e) {
+  const ms = (e.extra && e.extra.models) || [];
+  const now = ms.find(m => m.loaded) || ms.find(m => m.chosen);
+  if (picked[e.name] && now && picked[e.name] === now.id && now.loaded) delete picked[e.name];
+  const sel = picked[e.name] || (now && now.id) || '';
+  // Strata counts contexts in K of 1024 (204,800 is its 200K).
+  const ctx = n => n % 1024 === 0 ? n / 1024 + 'K' : tok(n);
+  const opts = ms.map(m => `<option value="${esc(m.id)}" ${m.id === sel ? 'selected' : ''} ${m.missing ? 'disabled' : ''}>${esc(m.name)}${m.context ? ' · ' + ctx(m.context) : ''}${m.loaded ? ' · loaded' : m.missing ? ' · not complete' : ''}</option>`).join('');
+  return {sel, changed: !!sel && !(now && now.loaded && now.id === sel),
+    html: `<select class="model" aria-label="Model ${esc(e.name)} loads" data-n="${esc(e.name)}" onchange="pickModel(this.dataset.n, this.value)">${opts}</select>`};
+}
+function pickModel(name, id) { picked[name] = id; renderEngines(view, true); }
+
+function renderEngines(v, force) {
   const busyOp = !!v.op;
+  // Keep a menu open while it is being used; a choice redraws at once.
+  if (!force && document.activeElement && document.activeElement.matches('#engines select')) return;
   const html = (v.engines || []).map(e => {
     const [st, cls] = engState(e);
     const vram = (Object.entries(e.vram_mib || {}).filter(([, m]) => m > 0).map(([g, m]) => `GPU${g} ${gib(m)} GiB`).join(' · ') || 'no VRAM')
@@ -179,12 +197,21 @@ function renderEngines(v) {
     if (e.kind === 'comfyui' && (v.gate.waiting || v.gate.running)) bits.push(`gate: ${v.gate.running} running, ${v.gate.waiting} waiting`);
     if (e.restore) bits.push('comes back after the ' + (v.mode === 'normal' ? 'current job' : v.mode));
     const m = e.extra && e.extra.last;
-    const rates = m ? `<div class="rates" title="Last request: ${esc(m.request)} at ${esc(m.at)}"><div><span>DECODE</span><b>${m.decode_tps || '—'}<small>t/s</small></b></div><div><span>PREFILL</span><b>${m.prompt_tps ? Math.round(m.prompt_tps).toLocaleString() : '—'}<small>t/s</small></b></div></div>
-      <div class="sub">last request ${esc(m.at)} · ${m.tokens.toLocaleString()} out · ${m.prompt_tokens.toLocaleString()} in, ${m.cached_pct}% cached${m.draft_total ? ` · draft ${m.draft_pct}%` : ''}</div>` : '';
-    const activeLabel = e.kind === 'comfyui' ? 'Give GPUs' : 'Use';
+    const hits = e.extra && e.extra.expert_hit_pct !== undefined ? ` · experts ${e.extra.expert_hit_pct}% in VRAM` : '';
+    // The request under way when the engine reports one (Strata), else the
+    // last one that finished, as the line under the tiles says.
+    const now = e.extra && e.extra.now;
+    const tiles = now ? [['DECODE NOW', now.decode_tps], [now.state === 'reading' ? 'PREFILL NOW' : 'PREFILL THIS REQUEST', now.prefill_tps]]
+      : m ? [['DECODE', m.decode_tps], ['PREFILL', m.prompt_tps]] : null;
+    const rates = (tiles ? `<div class="rates" title="${now ? 'The request under way' : `Last request: ${esc(m.request)} at ${esc(m.at)}`}">${tiles.map(([k, v], i) => `<div><span>${k}</span><b>${v ? (i ? Math.round(v).toLocaleString() : v) : '—'}<small>t/s</small></b></div>`).join('')}</div>` : '')
+      + (m ? `<div class="sub">last request ${esc(m.at)} · ${m.tokens.toLocaleString()} out · ${m.prompt_tokens.toLocaleString()} in, ${m.cached_pct}% cached${m.draft_total ? ` · draft ${m.draft_pct}%` : ''}${hits}</div>` : '');
+    const menu = e.extra && e.extra.models ? modelMenu(e) : null;
+    const activeLabel = e.kind === 'comfyui' ? 'Give GPUs' : menu && menu.changed && e.loaded ? 'Load' : 'Use';
+    const useOff = busyOp || (e.holder && e.loaded && !(menu && menu.changed));
+    const useBody = menu && menu.sel ? ` data-m="${esc(menu.sel)}"` : '';
     return `<div class="eng ${e.holder ? 'holder' : ''} ${e.aground ? 'aground' : ''}">
       <div class="eng-h"><span class="sw" style="background:${KIND_COLOR[e.kind] || 'var(--cyan)'}"></span><b>${esc(e.name)}</b><span class="kind">${esc(e.kind)} · GPU ${esc((e.gpus || []).join(','))}</span><span class="pill ${cls}"><span class="d"></span>${st}</span></div>
-      <div class="model" title="${esc(e.model)}">${esc(e.model || '—')}</div>
+      ${menu ? `<div class="model">${menu.html}</div>` : `<div class="model" title="${esc(e.model)}">${esc(e.model || '—')}</div>`}
       ${rates}
       <div class="sub">${vram}${e.detail ? ' · ' + esc(e.detail) : ''}</div>
       ${e.extra && e.extra.disk ? diskLine(e.extra.disk) : ''}
@@ -192,7 +219,7 @@ function renderEngines(v) {
       ${e.aground ? `<div class="errtxt">${aground(e.name, e.aground).replace(/<\/?b>/g, '')}</div>` : ''}
       ${e.error ? `<div class="errtxt">${esc(e.error)}</div>` : ''}
       <div class="actions">
-        <button class="primary" ${busyOp || (e.holder && e.loaded) ? 'disabled' : ''} onclick="post('/api/engines/${encodeURIComponent(e.name)}/activate')">${activeLabel}</button>
+        <button class="primary" ${useOff ? 'disabled' : ''}${useBody} onclick="post('/api/engines/${encodeURIComponent(e.name)}/activate', this.dataset.m ? {model: this.dataset.m} : undefined)">${activeLabel}</button>
         <button ${!(e.loaded || e.loading || (e.pids || []).length) ? 'disabled' : ''} onclick="post('/api/engines/${encodeURIComponent(e.name)}/release')">Release</button>
         ${e.aground ? `<button class="warn" data-n="${esc(e.name)}" onclick="reclaim(this.dataset.n)">Force stop</button>` : ''}
         ${e.has_log || e.kind === 'tabby' ? `<button data-n="${esc(e.name)}" onclick="openLog(this.dataset.n)">Log</button>` : ''}

@@ -13,8 +13,8 @@ in the background with a tray icon and a web dashboard.
   current holder to finish its work (a generation, a ComfyUI job), releases it,
   checks that the driver shows the memory free, then starts the next engine.
 - **Loads outside baton count too.** Pick a model in Unsloth Studio's own UI,
-  or run TabbyAPI's `start.bat` yourself, and baton releases whatever else
-  holds the cards: the newest load wins.
+  load one in the Strata app, or run TabbyAPI's `start.bat` yourself, and
+  baton releases whatever else holds the cards: the newest load wins.
 - **Games free the GPUs.** A game from Steam, Epic, GOG, Xbox, EA, Ubisoft, an
   emulator, or a folder you add stops every engine (running work gets 15 s),
   and the LLM comes back after you quit.
@@ -34,7 +34,7 @@ in the background with a tray icon and a web dashboard.
   so clients don't time out.
 - **Engine logs and stats.** TabbyAPI's output in the dashboard, with the last
   request's decode and prompt speed, draft (MTP) acceptance and time to first
-  token.
+  token; the same from Strata's own figures, with its expert cache hits.
 - **A dashboard with history**: memory over time per card, which model held
   the cards when, every switch with its timing, and per-request speeds and
   token counts (see [Dashboard](#dashboard)).
@@ -45,7 +45,8 @@ in the background with a tray icon and a web dashboard.
 - Windows 10 or 11, NVIDIA GPU(s) with a current driver (`nvidia-smi` works).
 - [Go 1.26+](https://go.dev/dl/) to build it.
 - Any of the supported engines: [TabbyAPI](https://github.com/theroyallab/tabbyAPI),
-  [Unsloth Studio](https://unsloth.ai), [ComfyUI](https://github.com/comfyanonymous/ComfyUI)
+  [Unsloth Studio](https://unsloth.ai), [Strata](https://github.com/Niko1221/Strata)
+  (the app or the terminal), [ComfyUI](https://github.com/comfyanonymous/ComfyUI)
   (portable or Desktop).
 
 ## Set up
@@ -96,21 +97,28 @@ gateway); where nothing was measured the page says so instead of guessing.
 **Engines & requests**:
 
 - **Engines**: each engine's state, model, last request speeds, VRAM and RAM,
-  with Use, Release, Force stop and Log.
+  with Use, Release, Force stop and Log. Strata's card has a menu of its
+  installed models: pick one and Load (or Use) has the Strata app bring it up.
 - **KV pool**: TabbyAPI's cache pool and context window (from the server, or
   the load in its log) and the prompt tokens of each request in flight; the
   slots of a llama.cpp server when one answers `/slots`.
-- **Throughput** (decode and prefill speed of each request), **token
+- **Throughput** (decode and prefill speed of each request, a line per
+  model; prefill only for prompts of 1k+ new tokens, since shorter ones
+  measure the request's overhead), **token
   ledger** (generated, fresh and cached tokens per hour, day, week and since
   the start), **leaderboard** per model, **recent requests**, and **context
   residency** (each request's tokens against its model's window).
 
 Where request figures come from: TabbyAPI's log, when baton started TabbyAPI,
-counts every request, including ones sent straight to its port. Other engines'
-requests are counted by the gateway (token usage from the answer, llama.cpp's
-timings when it sends them); requests sent to them directly are not seen. The
-counters, requests (7 days), timeline and voyages are kept in `harbor.json`
-across restarts; the tide starts over.
+counts every request, including ones sent straight to its port, and so does
+Strata's `/metrics`, whoever started it, and Unsloth Studio's API monitor
+(`/api/inference/monitor`, with an API key and request logging on; requests
+Studio passes on to another provider are left to that engine). Other engines'
+requests are counted by
+the gateway (token usage from the answer, llama.cpp's timings when it sends
+them); requests sent to them directly are not seen. The counters, requests (7
+days), timeline, voyages and how long each engine's starts took are kept in
+`harbor.json` across restarts; the tide starts over.
 
 ## Modes
 
@@ -186,6 +194,60 @@ GPUs (it stops the llama-server Studio runs the model in), but it can't load
 the model back. Models the gateway may load by name go in `baton.toml` as
 `[[engine.model]]`.
 
+**Strata.** A big mixture-of-experts model: on this PC about 23 GB of VRAM
+over both cards plus 20 GB of RAM, its experts mapped from the model files.
+Strata's server stays up when baton releases it: `POST /unload` ends its
+engine, which frees the VRAM and the RAM, and the next request (or baton)
+loads it again. Baton loads Strata models through the Strata app, so keep the
+app open:
+
+- **Its models**: the run configs Strata's setup wrote
+  (`%LOCALAPPDATA%\Strata\install\strata-<id>.json`). Pick one on the strata
+  card in the dashboard, or `baton use strata --model <id>`; the gateway also
+  loads one by its name or id. What was loaded comes back after a game.
+- **Loading goes through the app**: when no server has the model, baton asks
+  the Strata app to load it as its Load button does (with the cards, picture
+  reading and resource profile saved for that model) and waits for the app's
+  server. The app then shows the model, and its own API (`127.0.0.1:47831`,
+  which clients such as the DeepSeek harness call) serves it: that API knows
+  only the app's loads, so baton runs no Strata server of its own. With the
+  app closed baton can't load Strata, and says so before it frees anything.
+  Baton finds the app by its process (`strata-desktop.exe`); `url` is only
+  where the gateway sends a request when no Strata server is up.
+- **A server started some other way** (a run script, `strata launch`, or
+  [Strata's MCP tool](https://github.com/Niko1221/Strata/blob/main/docs/MCP_SERVER.md)
+  when an AI assistant starts a model, which baton names as such) is found by
+  its command line and unloaded and reloaded over its API. When two servers
+  could take the model, the app's comes first.
+- **The Strata app's server**: a model you load in the app runs on a port
+  of its own (18500 and up) with a new key each load. The app's runtime host
+  lets other programs wait on and end its processes, but not read them, so
+  baton knows the server by its port and the run config the app wrote for
+  that load (`%USERPROFILE%\.strata\data\native-instances`), which names the
+  key. Baton unloads and reloads it there; the app stays in charge of it.
+- **What it is doing**: from `/metrics`, the request being read or generated
+  and the ones waiting, so a switch waits for exactly those, plus every
+  finished request for the dashboard, whether it came through the gateway,
+  the app's chat or straight to the port.
+
+A request sent straight to Strata while it is unloaded makes it load by
+itself. Add baton to each run config so it asks for the cards first and loads
+onto free ones:
+
+```json
+"before_load": ["C:\\path\\to\\baton.exe", "make-room", "strata"],
+"before_load_strict": true,
+"before_load_timeout_s": 900
+```
+
+`baton make-room strata` releases whatever shares Strata's cards (and
+Strata's other server, if two run) and returns once they are free. During a
+game, a hold or a guest it exits 75 and Strata answers that request `503`.
+When baton isn't running it exits 0, so Strata still loads. The app copies a
+run config when it loads a model, so the hook takes effect from the next
+load. Strata's strict offline mode (`--offline`) refuses a `before_load`
+command.
+
 **ComfyUI.** Release waits for the queue, then calls ComfyUI's `/free`. Baton
 follows ComfyUI Desktop when it moves to another port. Install the **gate
 node** so jobs wait for the GPUs instead of grabbing them, however they're
@@ -229,7 +291,7 @@ action = "guest"
 
 When the guest starts:
 
-- The loaded LLM (TabbyAPI or Unsloth) finishes its request (up to
+- The loaded LLM (TabbyAPI, Unsloth or Strata) finishes its request (up to
   `[policy.guest] drain`, 60 s), saves its disk KV cache, and is released.
 - No LLM may load while it runs: the gateway answers `503` with
   `code: gpu_reserved`, and an LLM started by hand is released again.
@@ -271,10 +333,16 @@ models    each engine's model plus the aliases in `serves` and [[engine.model]]
 ```
 
 A model that isn't loaded is started for the request. Streaming requests get
-`: baton: starting tabby, 10s` comments while they wait. During a game or hold,
+`: baton: starting tabby, 10s (usually 45s)` comments while they wait (the
+usual time is the median of that engine's measured starts). During a game or hold,
 or while a guest runs, the gateway answers `503` with `code: gpu_reserved` and
 `Retry-After: 60`; while
 an engine is aground, `503` with `code: engine_aground` and `Retry-After: 30`.
+
+Hermes (and other agents) send side tasks such as context compression,
+session titles and vision to auxiliary models. Leave those on the main model:
+pointed at a second local model behind the gateway, every one of them swaps
+the cards to it and back.
 
 ## Streaming (Apollo, Sunshine, Moonlight, Steam Remote Play)
 
@@ -310,6 +378,7 @@ baton release ENGINE | free                   give them back
 baton reclaim ENGINE                          force-stop an engine stuck holding VRAM
 baton hold [--reason R] [--for 2h] | unhold   reserve the GPUs yourself
 baton hook stream-start|stream-end|game-start|game-end [--source S]
+baton make-room ENGINE                        free the GPUs for an engine about to load by itself
 baton key | config | autostart on|off | firewall | version
 ```
 
@@ -323,6 +392,7 @@ baton key | config | autostart on|off | firewall | version
 | `%LOCALAPPDATA%\baton\logs\<engine>.log` | output of engines baton started |
 | `%LOCALAPPDATA%\baton\gateway.key` | gateway API key |
 | `%LOCALAPPDATA%\baton\state.json` | pending restore and holds, kept across restarts |
+| `%LOCALAPPDATA%\baton\strata-model.json` | the Strata model baton loads (the one picked or last loaded) |
 | `%LOCALAPPDATA%\baton\harbor.json` | the dashboard's history: counters, requests, timeline, voyages |
 
 ## Two cards, fewer swaps
@@ -337,8 +407,8 @@ that needs both cards then triggers a swap.
 
 Young and built for one workstation first: tested daily on Windows 11 with an
 RTX 5070 Ti and an RTX 3060 (driver 617), running TabbyAPI (ExLlamaV3),
-Unsloth Studio, ComfyUI Desktop, Steam/Epic/standalone games and Apollo
-streaming. Linux is not supported. Issues and pull requests are welcome.
+Unsloth Studio, Strata 0.1.47 (app 0.2.2), ComfyUI Desktop,
+Steam/Epic/standalone games and Apollo streaming. Linux is not supported. Issues and pull requests are welcome.
 
 ## Uninstall
 
@@ -357,8 +427,12 @@ for a ComfyUI job to finish before a handoff, treating games as holders of the
 card, and the launcher-folder rules for spotting games. The dashboard's harbor
 look and its panels (ticket counter, tide, model timeline, departures, KV
 pool, token ledger, leaderboard, context residency) follow Berth's harbor
-dashboard. Baton is a separate implementation (no Berth code), written for
-Windows and multiple GPUs.
+dashboard. Later, with its author's blessing: reading Strata from `/health`,
+`/metrics` and `/slots`; how long each engine's starts usually take, measured
+rather than guessed; Epic Online Services not counting as a game; no process
+read as holding more VRAM than its card has; and the Hermes advice above.
+Baton is a separate implementation (no Berth code), written for Windows and
+multiple GPUs.
 
 ## License
 

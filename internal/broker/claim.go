@@ -12,8 +12,9 @@ import (
 )
 
 // Engines also load outside baton: a model picked in Unsloth Studio's UI,
-// TabbyAPI started from its own start.bat, a ComfyUI job queued without the
-// gate node. Baton treats such a load as a claim: the newest load wins, and
+// TabbyAPI started from its own start.bat, a model loaded in the Strata app,
+// a ComfyUI job queued without the gate node. Baton treats such a load as a
+// claim: the newest load wins, and
 // whatever shares a card with it is released, exactly as if baton had been
 // asked for the switch. During a game or hold nothing may load at all, and
 // while a guest runs no LLM may.
@@ -111,6 +112,29 @@ func (b *Broker) claimLocked() {
 			})
 			return
 		}
+	}
+
+	// Two servers of one engine on the cards (the Strata app loading a model
+	// while a server started otherwise has one): the newest keeps them, as
+	// between engines, and is loaded again once the other has let go.
+	for _, e := range b.engines {
+		m, ok := e.(engine.Multi)
+		if !ok || !m.Crowded() {
+			continue
+		}
+		name := e.Config().Name
+		b.ev.Infof("claim", name, "two of %s's servers are on the GPUs; the newest keeps them", name)
+		go b.submit("claim:"+name, name+" settles its servers", false, func(ctx context.Context) error {
+			if err := m.KeepOne(ctx, 0); err != nil {
+				return err
+			}
+			b.mu.Lock()
+			b.holder = name
+			b.reseat[name] = &reseatMark{freed: time.Now(), from: name + "'s other server"}
+			b.mu.Unlock()
+			return b.settled(nil)
+		})
+		return
 	}
 
 	// Newest occupant first.

@@ -24,6 +24,10 @@ func TestGameRules(t *testing.T) {
 		`C:\Program Files (x86)\Steam\steam.exe`:                                                 false,
 		`C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe`:       false,
 		`C:\Users\me\AppData\Local\Programs\Python\Python311\python.exe`:                         false,
+
+		// Epic's overlay and helpers run from the tray, not as a game (Berth #81).
+		`C:\Program Files (x86)\Epic Games\Epic Online Services\managedArtifacts\98bc\EOSOverlayRenderer-Win64-Shipping.exe`: false,
+		`C:\Program Files (x86)\Epic Games\Epic Online Services\EpicOnlineServicesUserHelper.exe`:                            false,
 	}
 	for path, want := range cases {
 		name := path[len(path)-len(baseName(path)):]

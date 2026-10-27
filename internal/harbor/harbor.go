@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,6 +29,7 @@ const (
 	reqKeep    = 7 * 24 * time.Hour
 	maxReqs    = 5000
 	saveEvery  = time.Minute
+	startKeep  = 20 // start times kept per engine and model
 )
 
 // Counters are what the broker caught, since Since.
@@ -158,21 +160,23 @@ type Recorder struct {
 	voyages []Voyage
 	reqs    []Request
 	byKey   map[string]int
+	starts  map[string][]float64 // seconds each start took, by engine and model
 	dirty   bool
 	saved   time.Time
 }
 
 type savedFile struct {
-	Counters Counters  `json:"counters"`
-	Ticket   int64     `json:"ticket"`
-	Spans    []Span    `json:"spans"`
-	Voyages  []Voyage  `json:"voyages"`
-	Requests []Request `json:"requests"`
+	Counters Counters             `json:"counters"`
+	Ticket   int64                `json:"ticket"`
+	Spans    []Span               `json:"spans"`
+	Voyages  []Voyage             `json:"voyages"`
+	Requests []Request            `json:"requests"`
+	Starts   map[string][]float64 `json:"starts,omitempty"`
 }
 
 // Open loads what an earlier run saved in dir ("" keeps nothing on disk).
 func Open(dir string) *Recorder {
-	r := &Recorder{tide: map[string]*series{}, missing: map[string]time.Time{}, byKey: map[string]int{}}
+	r := &Recorder{tide: map[string]*series{}, missing: map[string]time.Time{}, byKey: map[string]int{}, starts: map[string][]float64{}}
 	r.c.Since = time.Now()
 	if dir == "" {
 		return r
@@ -190,6 +194,9 @@ func Open(dir string) *Recorder {
 		r.c = s.Counters
 	}
 	r.ticket, r.voyages, r.reqs = s.Ticket, s.Voyages, s.Requests
+	if s.Starts != nil {
+		r.starts = s.Starts
+	}
 	// Stays still open when baton stopped ended by its last save.
 	end := time.Now()
 	if st, err := os.Stat(r.path); err == nil {
@@ -488,6 +495,52 @@ func (r *Recorder) Voyages(n int) []Voyage {
 	return out
 }
 
+// --- start times ---
+
+// Started records how long an engine took to come up with model, from the
+// moment baton asked it to the moment it answered loaded.
+func (r *Recorder) Started(engine, model string, d time.Duration) {
+	if r == nil || d <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k := engine + "\x00" + model
+	r.starts[k] = append(r.starts[k], d.Round(100*time.Millisecond).Seconds())
+	if n := len(r.starts[k]); n > startKeep {
+		r.starts[k] = append([]float64(nil), r.starts[k][n-startKeep:]...)
+	}
+	r.dirty = true
+}
+
+// Usual is how long a start of engine with model usually takes: the median
+// of the ones measured, or with none for that model, of the engine's others.
+// n is how many it is made of; with none it is unknown, never a guess.
+func (r *Recorder) Usual(engine, model string) (d time.Duration, n int) {
+	if r == nil {
+		return 0, 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	xs := append([]float64(nil), r.starts[engine+"\x00"+model]...)
+	if len(xs) == 0 {
+		for k, v := range r.starts {
+			if strings.HasPrefix(k, engine+"\x00") {
+				xs = append(xs, v...)
+			}
+		}
+	}
+	if len(xs) == 0 {
+		return 0, 0
+	}
+	sort.Float64s(xs)
+	mid := xs[len(xs)/2]
+	if len(xs)%2 == 0 {
+		mid = (xs[len(xs)/2-1] + mid) / 2
+	}
+	return time.Duration(mid * float64(time.Second)), len(xs)
+}
+
 // --- requests ---
 
 // Request records a finished request. One with the Key of a record already
@@ -586,7 +639,7 @@ func (r *Recorder) Save() error {
 		return nil
 	}
 	r.mu.Lock()
-	raw, err := json.Marshal(savedFile{Counters: r.c, Ticket: r.ticket, Spans: r.spans, Voyages: r.voyages, Requests: r.reqs})
+	raw, err := json.Marshal(savedFile{Counters: r.c, Ticket: r.ticket, Spans: r.spans, Voyages: r.voyages, Requests: r.reqs, Starts: r.starts})
 	r.dirty, r.saved = false, time.Now()
 	r.mu.Unlock()
 	if err != nil {

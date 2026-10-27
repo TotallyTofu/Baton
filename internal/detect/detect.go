@@ -43,7 +43,8 @@ var builtin = []rule{
 	{name: "steam", kind: "game", path: regexp.MustCompile(`(?i)\\steamapps\\common\\`),
 		not: regexp.MustCompile(`(?i)\\steamapps\\common\\(wallpaper_engine|Lossless Scaling|Steamworks Shared|Steam Controller Configs|SteamVR\\bin\\win64\\(vrserver|vrmonitor|vrcompositor|vrdashboard|vrwebhelper))`)},
 	{name: "epic", kind: "game", path: regexp.MustCompile(`(?i)\\Epic Games\\`),
-		not: regexp.MustCompile(`(?i)\\Epic Games\\(Launcher|EpicOnlineServices|DirectXRedist)\\`)},
+		// The overlay and helpers live in "Epic Online Services" on disk.
+		not: regexp.MustCompile(`(?i)\\Epic Games\\(Launcher|Epic ?Online ?Services|DirectXRedist)\\`)},
 	{name: "gog", kind: "game", path: regexp.MustCompile(`(?i)\\GOG (Galaxy\\)?Games\\`)},
 	{name: "xbox", kind: "game", path: regexp.MustCompile(`(?i)^[a-z]:\\XboxGames\\`),
 		not: regexp.MustCompile(`(?i)\\XboxGames\\GameSave\\`)},

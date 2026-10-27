@@ -50,12 +50,24 @@ func Processes() ([]Proc, error) {
 		return nil, err
 	}
 	var out []Proc
+	var sys map[int]sysProc
 	seen := map[int]bool{}
 	for {
 		pid := int(e.ProcessID)
 		if pid != 0 {
 			p := Proc{PID: pid, PPID: int(e.ParentProcessID), Name: windows.UTF16ToString(e.ExeFile[:])}
 			p.Path, p.Start, p.WorkingSet, p.Private, p.Access = identity(pid)
+			if !p.Access {
+				// One we may not query (elevated, or Strata's servers, which
+				// allow only waiting on them and ending them): the kernel's
+				// process list still has its start time and memory.
+				if sys == nil {
+					sys = systemProcs()
+				}
+				if s, ok := sys[pid]; ok {
+					p.Start, p.WorkingSet, p.Private = s.start, s.ws, s.priv
+				}
+			}
 			out = append(out, p)
 			seen[pid] = true
 		}
@@ -81,6 +93,45 @@ func Processes() ([]Proc, error) {
 	cmdCacheMu.Unlock()
 	return out, nil
 }
+
+// sysProc is what the kernel's process list says of a process.
+type sysProc struct {
+	start    int64
+	ws, priv uint64
+}
+
+// systemProcs reads the kernel's process list (NtQuerySystemInformation),
+// which names every process's start time and memory without opening it.
+func systemProcs() map[int]sysProc {
+	size := uint32(1 << 20)
+	for range 5 {
+		buf := make([]byte, size)
+		var n uint32
+		err := windows.NtQuerySystemInformation(windows.SystemProcessInformation, unsafe.Pointer(&buf[0]), size, &n)
+		if err == windows.STATUS_INFO_LENGTH_MISMATCH {
+			size = max(n+64<<10, 2*size) // processes started meanwhile
+			continue
+		}
+		if err != nil {
+			return nil
+		}
+		out := map[int]sysProc{}
+		entry := uint32(unsafe.Sizeof(windows.SYSTEM_PROCESS_INFORMATION{}))
+		for off := uint32(0); off+entry <= n; {
+			p := (*windows.SYSTEM_PROCESS_INFORMATION)(unsafe.Pointer(&buf[off]))
+			out[int(p.UniqueProcessID)] = sysProc{p.CreateTime, uint64(p.WorkingSetSize), uint64(p.PrivatePageCount)}
+			if p.NextEntryOffset == 0 {
+				break
+			}
+			off += p.NextEntryOffset
+		}
+		return out
+	}
+	return nil
+}
+
+// startOf is a process's start time from the kernel's list (0: not found).
+func startOf(pid int) int64 { return systemProcs()[pid].start }
 
 func identity(pid int) (path string, start int64, ws, priv uint64, ok bool) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
@@ -281,9 +332,17 @@ func Kill(procs []Proc, wait time.Duration) error {
 	for _, p := range ordered {
 		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(p.PID))
 		if err != nil {
-			continue // already gone, or not ours to touch
-		}
-		if p.Start != 0 {
+			// A process may let us end it but not query it (Strata's
+			// servers): its start time is then checked in the kernel's list.
+			h, err = windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, uint32(p.PID))
+			if err != nil {
+				continue // already gone, or not ours to touch
+			}
+			if p.Start != 0 && startOf(p.PID) != p.Start {
+				windows.CloseHandle(h)
+				continue
+			}
+		} else if p.Start != 0 {
 			var c, x, k, u windows.Filetime
 			if windows.GetProcessTimes(h, &c, &x, &k, &u) == nil {
 				if int64(c.HighDateTime)<<32|int64(c.LowDateTime) != p.Start {
@@ -316,7 +375,16 @@ func Kill(procs []Proc, wait time.Duration) error {
 func Alive(pid int, start int64) bool {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
-		return false
+		// One that lets us wait on it but not query it: it runs while the
+		// wait times out, and the kernel's list has its start time.
+		if h, err = windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid)); err != nil {
+			return false
+		}
+		defer windows.CloseHandle(h)
+		if ev, _ := windows.WaitForSingleObject(h, 0); ev != uint32(windows.WAIT_TIMEOUT) {
+			return false
+		}
+		return start == 0 || startOf(pid) == start
 	}
 	defer windows.CloseHandle(h)
 	var code uint32

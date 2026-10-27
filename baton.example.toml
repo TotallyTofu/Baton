@@ -15,6 +15,7 @@ enabled = true
 listen = "127.0.0.1:9799"
 require_key = true
 default_engine = "tabby"    # model names no engine claims go here ("" = 404)
+                            # (Strata answers to each installed model's name and id)
 
 [remote]
 # Also answer on this PC's Tailscale address, for Tailscale devices only (the
@@ -109,6 +110,22 @@ release = "unload"
 # model_path = "unsloth/Qwen3.8-9B-GGUF"
 # gguf_variant = "UD-Q4_K_XL"
 # max_seq_length = 32768
+
+[[engine]]
+name = "strata"
+kind = "strata"             # Strata (its server stays up; baton unloads/reloads its engine)
+url = "http://127.0.0.1:47831"  # the Strata app; requests go here only when no Strata server is up
+dir = 'D:\Strata'           # Strata's folder (its terminal's run configs are found there too)
+gpus = [0, 1]
+release = "unload"          # the engine ends (VRAM and mapped experts freed); the next request loads it again
+ready_timeout = "10m"
+# Baton loads the model you pick on its card in the dashboard (or
+# `baton use strata --model ID`), among the run configs Strata's setup wrote
+# (strata-<ID>.json), through the Strata app, as its Load button does: keep
+# the app open. Each server the app starts is found on its own port and key.
+# For requests sent straight to Strata, add to each run config:
+#   "before_load": ["<path to>\\baton.exe", "make-room", "strata"],
+#   "before_load_strict": true, "before_load_timeout_s": 900
 
 [[engine]]
 name = "comfyui"

@@ -201,6 +201,7 @@ type Broker struct {
 	cur          *op
 	curStage     string
 	curCancel    context.CancelFunc
+	acquiring    string // the engine baton is bringing up right now
 	queue        []*op
 	byKey        map[string]*op
 	wake         chan struct{}
@@ -1281,10 +1282,13 @@ func (b *Broker) doActivate(ctx context.Context, target engine.Engine, model, wh
 	// Never push the holder out for an engine that cannot come up.
 	if ts := b.fresh(ctx, target); !ts.Up && !ts.Loading && !ts.CanStart {
 		err := fmt.Errorf("%s is not running and has no start command", name)
-		if target.Config().Kind == "comfyui" {
+		switch target.Config().Kind {
+		case "comfyui":
 			err = fmt.Errorf("%s is not running (open ComfyUI Desktop)", name)
-		} else if target.Config().Kind == "unsloth" {
+		case "unsloth":
 			err = fmt.Errorf("%s is not running (open Unsloth Studio)", name)
+		case "strata":
+			err = fmt.Errorf("%s is not running and cannot start: %s", name, ts.Detail)
 		}
 		return err
 	} else if pf, ok := target.(engine.Preflighter); ok {
@@ -1292,9 +1296,105 @@ func (b *Broker) doActivate(ctx context.Context, target engine.Engine, model, wh
 			return err
 		}
 	}
+	if err := b.clearFor(ctx, target); err != nil {
+		return err
+	}
+	if h := b.heldFor(target); h != nil {
+		return h
+	}
+	b.stage("starting %s", name)
+	start := time.Now()
+	err := b.acquire(ctx, target, model)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			b.ev.Errorf("start", name, "%s failed to start: %v", name, err)
+		}
+		return err
+	}
+	b.mu.Lock()
+	prev := b.holder
+	b.holder = name
+	b.since[name] = time.Now()
+	if target.IsLLM() {
+		b.comfyTook = ""
+	}
+	b.mu.Unlock()
+	if prev != name {
+		b.count(func(c *harbor.Counters) { c.Switches++ })
+	}
+	if prev != name || time.Since(start) > 2*time.Second {
+		b.ev.Infof("switch", name, "%s holds the GPUs (%s, ready in %.1fs)", name, why, time.Since(start).Seconds())
+	}
+	return nil
+}
+
+// acquire brings e up with model. While it loads, the stage says how long
+// its starts usually take, and a start from cold is measured for the next
+// time (Berth's measured switch costs).
+func (b *Broker) acquire(ctx context.Context, e engine.Engine, model string) error {
+	name := e.Config().Name
+	s := b.fresh(ctx, e)
+	want := s.Model
+	if model != "" {
+		want = model
+		if ok, up := e.Serves(model); ok && up != "" {
+			want = up
+		}
+	}
+	loaded := s.Loaded
+	if mh, ok := e.(engine.ModelHolder); ok && loaded {
+		loaded = mh.HasLoaded(model)
+	}
+	cold := e.IsLLM() && !loaded
+	usual, n := b.Recorder().Usual(name, want)
+	b.mu.Lock()
+	b.acquiring = name
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.acquiring = ""
+		b.mu.Unlock()
+	}()
+	start := time.Now()
+	err := e.Acquire(ctx, model, func(p string) {
+		if cold && n > 0 {
+			b.stage("%s · usually %s", p, roughly(usual))
+		} else {
+			b.stage("%s", p)
+		}
+	})
+	if d := time.Since(start); err == nil && cold && d > time.Second {
+		b.Recorder().Started(name, b.fresh(ctx, e).Model, d)
+	}
+	return err
+}
+
+// Usual is how long a start of name with model usually takes (0: none was
+// measured yet).
+func (b *Broker) Usual(name, model string) time.Duration {
+	e := b.byName[name]
+	if e == nil {
+		return 0
+	}
+	if model != "" {
+		if ok, up := e.Serves(model); ok && up != "" {
+			model = up
+		}
+	} else {
+		b.mu.Lock()
+		model = b.st[name].Model
+		b.mu.Unlock()
+	}
+	d, _ := b.Recorder().Usual(name, model)
+	return d
+}
+
+// clearFor releases every other engine on target's cards. Memory an engine
+// kept after its release is still in use: it refuses before pushing anyone
+// else out.
+func (b *Broker) clearFor(ctx context.Context, target engine.Engine) error {
+	name := target.Config().Name
 	gpus := target.Config().GPUs
-	// Memory an engine kept after its release is still in use: refuse before
-	// pushing anyone else out.
 	if ag := b.agroundOn(gpus, name); ag != nil {
 		return ag
 	}
@@ -1323,33 +1423,64 @@ func (b *Broker) doActivate(ctx context.Context, target engine.Engine, model, wh
 			b.mu.Unlock()
 		}
 	}
-	if h := b.heldFor(target); h != nil {
-		return h
-	}
-	b.stage("starting %s", name)
-	start := time.Now()
-	err := target.Acquire(ctx, model, func(s string) { b.stage("%s", s) })
-	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			b.ev.Errorf("start", name, "%s failed to start: %v", name, err)
-		}
-		return err
+	return nil
+}
+
+// MakeRoom frees the cards for an engine that is about to load by itself: a
+// Strata server reloading for a request sent straight to it runs baton
+// through its before_load hook first, so it loads onto free cards instead of
+// fitting beside the holder. Whatever shares its cards is released as for a
+// switch, and so are the engine's other servers; pid is the process asking
+// (the server), whose server keeps the cards. While baton is bringing the
+// engine up itself the room is made already.
+func (b *Broker) MakeRoom(ctx context.Context, name string, pid int) error {
+	e := b.byName[name]
+	if e == nil {
+		return fmt.Errorf("no engine %q", name)
 	}
 	b.mu.Lock()
-	prev := b.holder
-	b.holder = name
-	b.since[name] = time.Now()
-	if target.IsLLM() {
-		b.comfyTook = ""
-	}
+	mine := b.acquiring == name
 	b.mu.Unlock()
-	if prev != name {
-		b.count(func(c *harbor.Counters) { c.Switches++ })
+	if mine {
+		return nil
 	}
-	if prev != name || time.Since(start) > 2*time.Second {
-		b.ev.Infof("switch", name, "%s holds the GPUs (%s, ready in %.1fs)", name, why, time.Since(start).Seconds())
+	if h := b.heldFor(e); h != nil {
+		b.count(func(c *harbor.Counters) { c.Refused++ })
+		return h
 	}
-	return nil
+	o := b.submit("room:"+name, "make room for "+name, false, func(ctx context.Context) error {
+		if err := b.clearFor(ctx, e); err != nil {
+			return err
+		}
+		if m, ok := e.(engine.Multi); ok {
+			if err := m.KeepOne(ctx, pid); err != nil {
+				return err
+			}
+		}
+		if h := b.heldFor(e); h != nil {
+			return h
+		}
+		b.mu.Lock()
+		prev := b.holder
+		b.holder = name
+		b.since[name] = time.Now()
+		if e.IsLLM() {
+			b.comfyTook = ""
+		}
+		b.mu.Unlock()
+		if prev != name {
+			b.count(func(c *harbor.Counters) { c.Switches++ })
+		}
+		b.ev.Infof("switch", name, "%s loads by itself; the GPUs are free for it", name)
+		return nil
+	})
+	err := wait(ctx, o)
+	var h *HeldError
+	var ag *AgroundError
+	if errors.As(err, &h) || errors.As(err, &ag) {
+		b.count(func(c *harbor.Counters) { c.Refused++ })
+	}
+	return err
 }
 
 // Activate gives the cards to an engine, releasing whatever shares them, and
@@ -1391,6 +1522,18 @@ func (b *Broker) Ready(name string) bool {
 		if o != e && overlap(o.Config().GPUs, e.Config().GPUs) && b.st[o.Config().Name].Loaded {
 			return false
 		}
+	}
+	return true
+}
+
+// ReadyFor reports whether name can serve model right now without a switch:
+// an engine that loads one of several models (Strata) must have that one.
+func (b *Broker) ReadyFor(name, model string) bool {
+	if !b.Ready(name) {
+		return false
+	}
+	if mh, ok := b.byName[name].(engine.ModelHolder); ok {
+		return mh.HasLoaded(model)
 	}
 	return true
 }
@@ -1532,6 +1675,13 @@ func (b *Broker) Models() []ModelEntry {
 			out = append(out, ModelEntry{ID: id, Engine: eng})
 		}
 	}
+	// What an engine can load (Strata's run configs), read before locking.
+	installed := map[string][]string{}
+	for _, e := range b.engines {
+		if l, ok := e.(engine.Lister); ok && e.IsLLM() {
+			installed[e.Config().Name] = l.ModelNames()
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, e := range b.engines {
@@ -1547,6 +1697,9 @@ func (b *Broker) Models() []ModelEntry {
 		}
 		if s := b.st[c.Name]; s.Model != "" {
 			add(s.Model, c.Name)
+		}
+		for _, n := range installed[c.Name] {
+			add(n, c.Name)
 		}
 	}
 	return out

@@ -141,6 +141,17 @@ func (s *Sampler) Sample() *Snapshot {
 			m[idx] = cur
 		}
 	}
+	// The counter reads a process's committed reservation, which a driver can
+	// report above what the card holds (Berth #82): no process holds more
+	// than the whole card.
+	for _, m := range snap.ByPID {
+		for idx, u := range m {
+			if g := snap.GPUByIndex(idx); g != nil && g.MemTotal > 0 && u.Dedicated > g.MemTotal {
+				u.Dedicated = g.MemTotal
+				m[idx] = u
+			}
+		}
+	}
 	for gi := range snap.GPUs {
 		g := &snap.GPUs[gi]
 		for pid, m := range snap.ByPID {

@@ -13,9 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sys/windows/registry"
-
 	"baton/internal/config"
+	"baton/internal/harbor"
 	"baton/internal/telemetry"
 	"baton/internal/win"
 )
@@ -28,15 +27,17 @@ import (
 type unsloth struct {
 	base
 	smu       sync.Mutex
-	loaded    []string       // identifiers loaded at last probe
-	current   map[string]any // last status of a loaded model, for restoring it
-	known     map[int]int64  // model servers Studio has reported, PID -> start
-	placedFor string         // the model placedAt belongs to
-	placedAt  time.Time      // when Studio fitted it to the free memory
+	loaded    []string             // identifiers loaded at last probe
+	current   map[string]any       // last status of a loaded model, for restoring it
+	known     map[int]int64        // model servers Studio has reported, PID -> start
+	placedFor string               // the model placedAt belongs to
+	placedAt  time.Time            // when Studio fitted it to the free memory
+	own       map[string]time.Time // models Studio ran itself (base id) -> last seen
+	seen      map[string]string    // monitor rows recorded -> what they said then
 }
 
 func newUnsloth(c config.Engine, env *Env) *unsloth {
-	u := &unsloth{base: base{cfg: c, env: env}, known: map[int]int64{}}
+	u := &unsloth{base: base{cfg: c, env: env}, known: map[int]int64{}, own: map[string]time.Time{}, seen: map[string]string{}}
 	u.current = u.readSaved()
 	return u
 }
@@ -148,23 +149,7 @@ func (u *unsloth) unregistered(servers []modelServer, reported bool) []string {
 
 func (u *unsloth) IsLLM() bool { return true }
 
-func (u *unsloth) key() string {
-	if u.cfg.APIKeyEnv != "" {
-		if v := strings.TrimSpace(os.Getenv(u.cfg.APIKeyEnv)); v != "" {
-			return v
-		}
-		// setx writes the user environment, which processes started earlier
-		// (this daemon, the terminal it came from) never see; read it there.
-		if k, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE); err == nil {
-			v, _, err := k.GetStringValue(u.cfg.APIKeyEnv)
-			k.Close()
-			if err == nil && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
-			}
-		}
-	}
-	return readSecretFile(u.cfg.APIKeyFile)
-}
+func (u *unsloth) key() string { return u.base.key() }
 
 func (u *unsloth) hdr() http.Header {
 	h := http.Header{}
@@ -302,6 +287,12 @@ func (u *unsloth) Probe(ctx context.Context, snap *telemetry.Snapshot) Status {
 	}
 	u.smu.Unlock()
 
+	ran := append(append(append([]string(nil), loaded...), loading...), st.Model)
+	for _, s := range servers {
+		ran = append(ran, s.model)
+	}
+	st.Metered = u.monitor(pctx, ran)
+
 	// Every request, from Studio's chat or its OpenAI API, runs in a slot.
 	if st.Loaded {
 		if sl := slotsOf(pctx, snap, servers); len(sl) > 0 {
@@ -379,6 +370,142 @@ func slotsOf(ctx context.Context, snap *telemetry.Snapshot, servers []modelServe
 		return out
 	}
 	return nil
+}
+
+// monitorRow is a row of Studio's API monitor (/api/inference/monitor): the
+// last 50 OpenAI-compatible requests it took, and the model loads between.
+type monitorRow struct {
+	ID         string   `json:"id"`
+	Kind       string   `json:"kind"` // "request", or "lifecycle" for a load
+	Endpoint   string   `json:"endpoint"`
+	Model      string   `json:"model"`
+	Status     string   `json:"status"` // running, completed, error, cancelled
+	Finished   *float64 `json:"finished_at"`
+	DurMS      *float64 `json:"duration_ms"`
+	Window     *int     `json:"context_length"`
+	Prompt     *int     `json:"prompt_tokens"`
+	Output     *int     `json:"completion_tokens"`
+	Error      string   `json:"error"`
+	FirstMS    *float64 `json:"ttft_ms"`
+	DecodeTPS  *float64 `json:"tok_per_sec"`
+	PromptTPS  *float64 `json:"prompt_tok_per_sec"`
+	PromptProg *struct {
+		Cached *int `json:"cached"`
+	} `json:"prompt_progress"`
+}
+
+// baseModel is a model id without its GGUF variant: Studio loads
+// "org/Model-GGUF:UD-Q4_K_XL" and requests name "org/Model-GGUF".
+func baseModel(id string) string {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if i := strings.LastIndexByte(id, ':'); i > strings.LastIndexAny(id, `/\`) {
+		id = id[:i]
+	}
+	return id
+}
+
+// monitor hands the requests Studio finished to the history, once each, and
+// reports whether its monitor answered: then Studio counts every request,
+// sent through the gateway or straight to it. Studio also lists requests it
+// passed on to another provider (TabbyAPI's, say), which that engine counts
+// itself; only rows for models Studio ran are kept. ran is what it runs now.
+func (u *unsloth) monitor(ctx context.Context, ran []string) bool {
+	if u.env.Record == nil {
+		return false
+	}
+	var m struct {
+		Logging bool         `json:"logging_enabled"`
+		Entries []monitorRow `json:"entries"`
+	}
+	mctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	err := doJSON(mctx, "GET", u.cfg.URL+"/api/inference/monitor", u.hdr(), nil, &m)
+	cancel()
+	if err != nil || !m.Logging {
+		return false
+	}
+	now := time.Now()
+	u.smu.Lock()
+	for _, id := range ran {
+		if id != "" {
+			u.own[baseModel(id)] = now
+		}
+	}
+	for _, r := range m.Entries {
+		if r.Kind == "lifecycle" && r.Model != "" {
+			u.own[baseModel(r.Model)] = now
+		}
+	}
+	for id, t := range u.own {
+		if now.Sub(t) > 7*24*time.Hour {
+			delete(u.own, id)
+		}
+	}
+	var out []harbor.Request
+	for i := len(m.Entries) - 1; i >= 0; i-- { // oldest first
+		r := m.Entries[i]
+		if r.Kind != "request" || r.ID == "" || r.Status == "running" || r.Finished == nil {
+			continue
+		}
+		if _, ok := u.own[baseModel(r.Model)]; !ok {
+			continue
+		}
+		key := u.cfg.Name + "|" + r.ID
+		q := harbor.Request{
+			Key: key, At: unixTime(*r.Finished), Engine: u.cfg.Name, Model: r.Model, Source: "monitor",
+			Route: strings.TrimPrefix(r.Endpoint, "/v1/"), Status: http.StatusOK,
+			Prompt: deref(r.Prompt), Output: deref(r.Output), Window: deref(r.Window),
+			PromptTPS: derefF(r.PromptTPS), DecodeTPS: derefF(r.DecodeTPS),
+			FirstTok: derefF(r.FirstMS) / 1000, Total: derefF(r.DurMS) / 1000,
+		}
+		if r.PromptProg != nil {
+			q.Cached = min(deref(r.PromptProg.Cached), q.Prompt)
+		}
+		switch r.Status {
+		case "completed":
+		case "cancelled":
+			q.Status, q.Error = 499, "cancelled"
+		default:
+			q.Status, q.Error = http.StatusInternalServerError, r.Error
+			if q.Error == "" {
+				q.Error = r.Status
+			}
+		}
+		// Usage can land after the row finished: a changed row is recorded again
+		// and replaces itself.
+		said := fmt.Sprint(q.Status, q.Prompt, q.Cached, q.Output, q.DecodeTPS)
+		if u.seen[key] == said {
+			continue
+		}
+		if len(u.seen) > 2000 {
+			clear(u.seen)
+		}
+		u.seen[key] = said
+		out = append(out, q)
+	}
+	u.smu.Unlock()
+	for _, q := range out {
+		u.env.Record(q)
+	}
+	return true
+}
+
+func deref(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func derefF(p *float64) float64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func unixTime(s float64) time.Time {
+	sec := int64(s)
+	return time.Unix(sec, int64((s-float64(sec))*1e9))
 }
 
 func (u *unsloth) Release(ctx context.Context, mode string, st Status) error {

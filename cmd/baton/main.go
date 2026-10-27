@@ -70,6 +70,9 @@ act
   unhold                 end a hold
   hook EVENT [--source S]              stream-start | stream-end | game-start | game-end
                                        (for Apollo prep commands; always exits 0)
+  make-room ENGINE       free the GPUs for an engine about to load by itself
+                         (Strata's before_load hook); exits 75 while they are
+                         reserved, 0 when free or when baton is not running
 `
 
 func main() {
@@ -106,9 +109,9 @@ func main() {
 	}
 	cfg, err := config.Load(path)
 	if err != nil {
-		if cmd == "hook" {
+		if cmd == "hook" || cmd == "make-room" {
 			fmt.Fprintln(os.Stderr, "baton:", err)
-			return
+			return // never stop the program that runs it
 		}
 		fail(err)
 	}
@@ -151,6 +154,8 @@ func main() {
 		code = simple(cfg, "/api/unhold", nil, "hold released")
 	case "hook":
 		code = cmdHook(cfg, rest)
+	case "make-room":
+		code = cmdMakeRoom(cfg, rest)
 	case "key":
 		k, err := gateway.LoadKey(cfg)
 		if err != nil {
@@ -396,6 +401,21 @@ func cmdAutostart(args []string, cfgPath string) int {
 
 // --- client side ---
 
+// daemonDown is a call that reached no daemon.
+type daemonDown struct{ addr string }
+
+func (e *daemonDown) Error() string {
+	return fmt.Sprintf("baton daemon not reachable at %s (start it with: baton start)", e.addr)
+}
+
+// statusError is the daemon's refusal or failure.
+type statusError struct {
+	code int
+	msg  string
+}
+
+func (e *statusError) Error() string { return e.msg }
+
 func call(cfg *config.Config, method, path string, in, out any, timeout time.Duration) error {
 	var body io.Reader
 	if in != nil {
@@ -411,16 +431,16 @@ func call(cfg *config.Config, method, path string, in, out any, timeout time.Dur
 	c := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}
 	resp, err := c.Do(req)
 	if err != nil {
-		return fmt.Errorf("baton daemon not reachable at %s (start it with: baton start)", cfg.Daemon.Listen)
+		return &daemonDown{cfg.Daemon.Listen}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode/100 != 2 {
 		var e struct{ Error string }
 		if json.Unmarshal(raw, &e) == nil && e.Error != "" {
-			return errors.New(e.Error)
+			return &statusError{resp.StatusCode, e.Error}
 		}
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return &statusError{resp.StatusCode, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))}
 	}
 	if out != nil {
 		return json.Unmarshal(raw, out)
@@ -445,7 +465,7 @@ func simple(cfg *config.Config, path string, in any, ok string) int {
 
 func cmdUse(cfg *config.Config, args []string) int {
 	fs := flag.NewFlagSet("use", flag.ExitOnError)
-	model := fs.String("model", "", "model to load (Unsloth)")
+	model := fs.String("model", "", "model to load (Unsloth, Strata)")
 	noWait := fs.Bool("no-wait", false, "return at once")
 	if len(args) == 0 {
 		fail(errors.New("usage: baton use ENGINE [--model M] [--no-wait]"))
@@ -481,6 +501,35 @@ func cmdHook(cfg *config.Config, args []string) int {
 		fmt.Fprintln(os.Stderr, "baton:", err)
 	}
 	return 0 // never fail the caller (Apollo aborts a launch when a prep command fails)
+}
+
+// cmdMakeRoom is an engine's own before-load hook: Strata's server runs it
+// (as "before_load" in its run config) before it starts its engine again for
+// a request sent straight to it, and loads once it returns. Its parent is
+// that server, which keeps the cards. It exits 0 once the GPUs are free for
+// the engine, and also when baton is not running, since the engine must
+// still load then; 75 (try again later) while baton keeps them for a game, a
+// hold or a guest, or an engine is aground there.
+func cmdMakeRoom(cfg *config.Config, args []string) int {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: baton make-room ENGINE")
+		return 2
+	}
+	err := call(cfg, "POST", "/api/engines/"+args[0]+"/room?wait=1", map[string]any{"pid": os.Getppid()}, nil, 30*time.Minute)
+	var down *daemonDown
+	var st *statusError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &down):
+		fmt.Fprintln(os.Stderr, "baton:", err, "(loading anyway)")
+		return 0
+	case errors.As(err, &st) && st.code == http.StatusConflict:
+		fmt.Fprintln(os.Stderr, "baton:", err)
+		return 75
+	}
+	fmt.Fprintln(os.Stderr, "baton:", err)
+	return 1
 }
 
 func cmdEvents(cfg *config.Config, args []string) int {

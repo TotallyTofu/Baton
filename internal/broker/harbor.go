@@ -313,15 +313,21 @@ type RequestsView struct {
 	Recent     []harbor.Request   `json:"recent"`    // newest first
 	Residency  []harbor.Request   `json:"residency"` // served requests, oldest first
 	Throughput []Throughput       `json:"throughput"`
-	Sources    map[string]string  `json:"sources"` // engine -> where its request figures come from
+	// Models are the models each engine served in the last 7 days, by name,
+	// whatever the range: the throughput chart colours them in this order, so
+	// a model keeps its colour from 24h to 7d.
+	Models  map[string][]string `json:"models"`
+	Sources map[string]string   `json:"sources"` // engine -> where its request figures come from
 }
 
 // Throughput is one served request on the throughput chart.
 type Throughput struct {
 	T      int64   `json:"t"`
 	Engine string  `json:"engine"`
+	Model  string  `json:"model,omitempty"`
 	Decode float64 `json:"decode,omitempty"`
 	Prompt float64 `json:"prompt,omitempty"`
+	Fresh  int     `json:"fresh,omitempty"` // prompt tokens read in, not reused from the cache
 }
 
 func (b *Broker) Requests(rng time.Duration) RequestsView {
@@ -347,13 +353,26 @@ func (b *Broker) Requests(rng time.Duration) RequestsView {
 	for i, j := 0, len(v.Residency)-1; i < j; i, j = i+1, j-1 {
 		v.Residency[i], v.Residency[j] = v.Residency[j], v.Residency[i]
 	}
+	rated := func(q harbor.Request) bool { return q.OK() && (q.DecodeTPS > 0 || q.PromptTPS > 0) }
 	for _, q := range inRange {
-		if q.OK() && (q.DecodeTPS > 0 || q.PromptTPS > 0) {
-			v.Throughput = append(v.Throughput, Throughput{T: q.At.Unix(), Engine: q.Engine, Decode: q.DecodeTPS, Prompt: q.PromptTPS})
+		if rated(q) {
+			v.Throughput = append(v.Throughput, Throughput{T: q.At.Unix(), Engine: q.Engine, Model: q.Model,
+				Decode: q.DecodeTPS, Prompt: q.PromptTPS, Fresh: max(q.Prompt-q.Cached, 0)})
 		}
 	}
-	if n := len(v.Throughput); n > 2000 {
-		v.Throughput = v.Throughput[n-2000:]
+	// The whole range, so 7d reaches back the full week; the cap only bounds
+	// the payload.
+	if n := len(v.Throughput); n > 20000 {
+		v.Throughput = v.Throughput[n-20000:]
+	}
+	v.Models = map[string][]string{}
+	for _, q := range all {
+		if rated(q) && q.Model != "" && !slices.Contains(v.Models[q.Engine], q.Model) {
+			v.Models[q.Engine] = append(v.Models[q.Engine], q.Model)
+		}
+	}
+	for _, ms := range v.Models {
+		slices.SortFunc(ms, func(a, b string) int { return strings.Compare(strings.ToLower(a), strings.ToLower(b)) })
 	}
 
 	b.mu.Lock()
@@ -379,6 +398,10 @@ func (b *Broker) Requests(rng time.Duration) RequestsView {
 			v.Sources[name] = "TabbyAPI's log when baton started it, else the gateway"
 		case s.Kind == "tabby":
 			v.Sources[name] = "TabbyAPI's log when baton started it"
+		case s.Kind == "strata":
+			v.Sources[name] = "Strata's /metrics: every request, sent through the gateway or straight to it"
+		case s.Kind == "unsloth" && s.Metered:
+			v.Sources[name] = "Studio's API monitor: every request, sent through the gateway or straight to it"
 		case b.cfg.Gateway.Enabled:
 			v.Sources[name] = "the gateway (requests sent to " + name + " directly are not seen)"
 		default:
@@ -388,10 +411,11 @@ func (b *Broker) Requests(rng time.Duration) RequestsView {
 	return v
 }
 
-// Metered reports whether an engine's own log counts its requests right now
-// (TabbyAPI that baton started), so the gateway need not.
+// Metered reports whether the engine counts its requests itself right now
+// (TabbyAPI's log when baton started it, Strata's /metrics, Studio's API
+// monitor), so the gateway need not.
 func (b *Broker) Metered(name string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.st[name].BusyExact
+	return b.st[name].BusyExact || b.st[name].Metered
 }

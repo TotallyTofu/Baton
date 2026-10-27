@@ -14,11 +14,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows/registry"
 
 	"baton/internal/config"
 	"baton/internal/events"
@@ -40,6 +43,7 @@ type Status struct {
 	Busy      bool           `json:"busy"`
 	BusyWhy   string         `json:"busy_why,omitempty"`
 	BusyExact bool           `json:"busy_exact,omitempty"` // Busy is authoritative; don't infer work from GPU load
+	Metered   bool           `json:"metered,omitempty"`    // it records every request it serves itself (Studio's monitor)
 	Detail    string         `json:"detail,omitempty"`
 	PIDs      []int          `json:"pids,omitempty"`
 	VRAMMiB   map[int]int    `json:"vram_mib"` // per GPU index
@@ -85,6 +89,29 @@ type Preflighter interface {
 	Preflight(model string, st Status) error
 }
 
+// Lister is implemented by engines that know the models they can load (each
+// Strata run config), so the gateway lists those names too.
+type Lister interface {
+	ModelNames() []string
+}
+
+// ModelHolder is implemented by engines that load one of several models
+// themselves (Strata): HasLoaded reports whether a request for model can go
+// to what is loaded now, or needs a switch first.
+type ModelHolder interface {
+	HasLoaded(model string) bool
+}
+
+// Multi is implemented by engines that can run more than one server on the
+// same cards (the Strata app's and one started otherwise). Crowded reports,
+// from the last probe, whether two of them occupy the cards. KeepOne makes
+// every server but one let go and waits until they have: the one with pid
+// among its processes, or with pid 0 the newest to load.
+type Multi interface {
+	Crowded() bool
+	KeepOne(ctx context.Context, pid int) error
+}
+
 // Env is what engines need from the daemon.
 type Env struct {
 	StateDir string
@@ -99,6 +126,8 @@ func New(c config.Engine, env *Env) (Engine, error) {
 		return newTabby(c, env), nil
 	case "unsloth":
 		return newUnsloth(c, env), nil
+	case "strata":
+		return newStrata(c, env), nil
 	case "comfyui":
 		return newComfy(c, env), nil
 	}
@@ -119,6 +148,26 @@ type base struct {
 }
 
 func (b *base) Config() config.Engine { return b.cfg }
+
+// key is the API key the engine's config points to: api_key_env, else
+// api_key_file.
+func (b *base) key() string {
+	if b.cfg.APIKeyEnv != "" {
+		if v := strings.TrimSpace(os.Getenv(b.cfg.APIKeyEnv)); v != "" {
+			return v
+		}
+		// setx writes the user environment, which processes started earlier
+		// (this daemon, the terminal it came from) never see; read it there.
+		if k, err := registry.OpenKey(registry.CURRENT_USER, "Environment", registry.QUERY_VALUE); err == nil {
+			v, _, err := k.GetStringValue(b.cfg.APIKeyEnv)
+			k.Close()
+			if err == nil && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	return readSecretFile(b.cfg.APIKeyFile)
+}
 
 func (b *base) Interrupt(context.Context) error { return nil }
 
@@ -244,10 +293,18 @@ func (b *base) launch() error {
 			}
 		}
 	}
+	return b.launchCmd(argv, b.cfg.Dir, nil, nil)
+}
+
+// launchCmd starts argv in dir the way launch does. env is added to the
+// environment after the engine's own, and variables named in drop are left
+// out of it.
+func (b *base) launchCmd(argv []string, dir string, env, drop []string) error {
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = b.cfg.Dir
+	cmd.Dir = dir
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(strings.ToUpper(kv), "NODEFAULTCURRENTDIRECTORYINEXEPATH=") {
+		k, _, _ := strings.Cut(strings.ToUpper(kv), "=")
+		if k != "NODEFAULTCURRENTDIRECTORYINEXEPATH" && !slices.Contains(drop, k) {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
@@ -255,6 +312,7 @@ func (b *base) launch() error {
 	for k, v := range b.cfg.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
+	cmd.Env = append(cmd.Env, env...)
 	const createNewConsole, createNoWindow, createNewProcessGroup = 0x10, 0x08000000, 0x200
 	attr := &syscall.SysProcAttr{CreationFlags: createNewProcessGroup}
 	if b.cfg.ShowWindow {
@@ -272,7 +330,7 @@ func (b *base) launch() error {
 		// Without a console, Python writes in the ANSI code page (box-drawing
 		// characters then crash its logger) and wraps at 80 columns.
 		cmd.Env = append(cmd.Env, "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8", "COLUMNS=200")
-		fmt.Fprintf(f, "\n===== baton started %s at %s =====\n", strings.Join(b.cfg.Start, " "), time.Now().Format(time.RFC3339))
+		fmt.Fprintf(f, "\n===== baton started %s at %s =====\n", strings.Join(argv, " "), time.Now().Format(time.RFC3339))
 		cmd.Stdout, cmd.Stderr = f, f
 		defer f.Close() // the child keeps its own handle
 	}
@@ -303,7 +361,7 @@ func (b *base) launch() error {
 		}
 		b.mu.Unlock()
 	}()
-	b.env.Events.Infof("start", b.cfg.Name, "started %s (pid %d)", strings.Join(b.cfg.Start, " "), cmd.Process.Pid)
+	b.env.Events.Infof("start", b.cfg.Name, "started %s (pid %d)", strings.Join(argv, " "), cmd.Process.Pid)
 	return nil
 }
 

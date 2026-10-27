@@ -215,13 +215,18 @@ function drawTimeline(box, spans, opts) {
   S('line', {class: 'now', x1: X1, x2: X1, y1: 4, y2: Y1}, svg);
 }
 
-// --- throughput: tokens per second per request, per engine ---
+// --- throughput: tokens per second per request, per engine and model ---
 
+// Drag across it to zoom to that stretch of time (opts.onZoom gets the window,
+// opts.view is the one shown); double-click to zoom back out. The y-axis fits
+// the requests in view.
 function drawRate(box, pts, field, opts) {
+  if (box.dragging) return; // a poll mid-drag keeps the chart being dragged on
   const h = box.clientWidth < 500 ? 150 : 180;
-  const now = opts.now, t0 = now - opts.range, t1 = now;
-  const data = pts.filter(p => p[field] > 0 && p.t >= t0);
-  if (!data.length) return emptyChart(box, opts.empty, 50);
+  const [t0, t1] = opts.view || [opts.now - opts.range, opts.now];
+  if (opts.onZoom) box.ondblclick = () => opts.onZoom(null);
+  const data = pts.filter(p => p[field] > 0 && p.t >= t0 && p.t <= t1 && (!opts.keep || opts.keep(p)));
+  if (!data.length) return emptyChart(box, opts.view ? 'No requests in this window: double-click to zoom out.' : opts.empty, 50);
   const [svg, w] = frame(box, h);
   const X0 = 46, X1 = w - 10, Y0 = 18, Y1 = h - 22;
   const max = Math.max(...data.map(p => p[field])) * 1.1;
@@ -233,22 +238,43 @@ function drawRate(box, pts, field, opts) {
   for (let v = 0; v <= top + 1e-9; v += step) yt.push({v, y: y(v)});
   axes(svg, X0, X1, Y0, Y1, t0, t1, yt, v => v >= 1000 ? (v / 1000) + 'k' : String(v));
   const lab = S('text', {x: X0 + 4, y: Y0 - 6, class: 'tl-label'}, svg); lab.textContent = opts.title;
+  // One line per engine and model.
   const by = {};
-  for (const p of data) (by[p.engine] = by[p.engine] || []).push(p);
-  for (const [eng, ps] of Object.entries(by)) {
-    const c = opts.color(eng);
+  for (const p of data) { const k = p.engine + '\x00' + (p.model || ''); (by[k] = by[k] || []).push(p); }
+  for (const ps of Object.values(by)) {
+    const c = opts.color(ps[0]);
     if (ps.length > 1) S('polyline', {points: ps.map(p => `${x(p.t).toFixed(1)},${y(p[field]).toFixed(1)}`).join(' '), fill: 'none', stroke: c, 'stroke-width': 1.2, opacity: .45}, svg);
     for (const p of ps) S('circle', {cx: x(p.t), cy: y(p[field]), r: 2.6, fill: c}, svg);
   }
   const tip = tipFor(box);
+  const sel = S('rect', {y: Y0, height: Y1 - Y0, width: 0, fill: 'var(--cyan)', opacity: .14, visibility: 'hidden'}, svg);
+  const atX = ev => { const r = svg.getBoundingClientRect(); return Math.min(Math.max((ev.clientX - r.left) / r.width * w, X0), X1); };
+  let from = null;
+  const endDrag = () => { from = null; box.dragging = false; sel.setAttribute('visibility', 'hidden'); };
+  if (opts.onZoom) {
+    svg.onpointerdown = ev => { if (ev.button) return; from = atX(ev); box.dragging = true; svg.setPointerCapture(ev.pointerId); };
+    svg.onpointerup = ev => {
+      if (from === null) return;
+      const a = Math.min(from, atX(ev)), b = Math.max(from, atX(ev));
+      endDrag();
+      const t = px => t0 + (px - X0) / (X1 - X0) * (t1 - t0);
+      if (b - a >= 6) opts.onZoom([t(a), t(b)]);
+    };
+    svg.onpointercancel = endDrag;
+  }
   svg.onpointermove = ev => {
+    if (from !== null) {
+      const px = atX(ev);
+      sel.setAttribute('x', Math.min(from, px)); sel.setAttribute('width', Math.abs(px - from)); sel.setAttribute('visibility', 'visible');
+      return tip.hide();
+    }
     const r = svg.getBoundingClientRect();
     const px = (ev.clientX - r.left) / r.width * w, py = (ev.clientY - r.top) / r.height * h;
     let best = null, bd = 1e9;
     for (const p of data) { const d = Math.hypot(x(p.t) - px, y(p[field]) - py); if (d < bd) { bd = d; best = p; } }
     if (!best || bd > 40) return tip.hide();
     const br = box.getBoundingClientRect();
-    tip.show(`<div class="h">${fullClock(best.t)}</div><div class="r"><span><i style="background:${opts.color(best.engine)}"></i>${escT(best.engine)}</span><b>${best[field].toLocaleString()} t/s</b></div>`, ev.clientX - br.left, ev.clientY - br.top);
+    tip.show(`<div class="h">${fullClock(best.t)}</div><div class="r"><span><i style="background:${opts.color(best)}"></i>${escT(best.engine)}</span><b>${best[field].toLocaleString()} t/s</b></div>${best.model ? `<div>${escT(best.model)}</div>` : ''}${opts.note ? `<div class="h" style="margin:2px 0 0">${opts.note(best)}</div>` : ''}`, ev.clientX - br.left, ev.clientY - br.top);
   };
   svg.onpointerleave = () => tip.hide();
 }

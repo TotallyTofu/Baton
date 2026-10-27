@@ -18,7 +18,7 @@ pressRange($('#rRange'), rRange);
 $('#rRange').onclick = ev => {
   const b = ev.target.closest('button');
   if (!b) return;
-  rRange = b.dataset.r; store.set('rrange', rRange); pressRange($('#rRange'), rRange); pollRequests();
+  rRange = b.dataset.r; store.set('rrange', rRange); pressRange($('#rRange'), rRange); tputZoom = null; pollRequests();
 };
 
 function renderRequests(r) {
@@ -69,7 +69,7 @@ function renderPools(v) {
         const f = s.window ? Math.min(1, s.used / s.window) : 0;
         return `<div class="slot ${s.busy ? 'busy' : ''}" title="slot ${s.id}: ${s.used.toLocaleString()} of ${s.window.toLocaleString()} tokens${s.cached ? `, ${s.cached.toLocaleString()} cached` : ''}${s.busy ? ', working' : ''}"><div class="cell"><i style="height:${(f * 100).toFixed(1)}%"></i></div>${Math.round(f * 100)}%<br>s${s.id}</div>`;
       }).join('');
-      return `<div class="pool">${head}<span class="r">${sl.length} slot${sl.length === 1 ? '' : 's'} · ${tok(sl[0].window)} window</span></div><div class="slots">${cells}</div><div class="note">llama.cpp /slots: prompt tokens in each slot against its window</div></div>`;
+      return `<div class="pool">${head}<span class="r">${sl.length} slot${sl.length === 1 ? '' : 's'} · ${tok(sl[0].window)} window</span></div><div class="slots">${cells}</div><div class="note">${e.kind === 'strata' ? 'Strata\'s /slots' : 'llama.cpp /slots'}: prompt tokens in each slot against its window</div></div>`;
     }
     if (kv && (kv.pool || kv.window)) {
       reporting++;
@@ -91,14 +91,47 @@ function renderPools(v) {
 }
 
 // --- throughput ---
+// A prompt with fewer new tokens than this is mostly the request's fixed
+// overhead, not prefill: 42 new tokens read at 45 t/s says nothing about speed.
+const LONG_PROMPT = 1000;
+
+// Each model has its own colour: an engine's first model (by name, over the
+// last 7 days) takes the engine's, the next two the engine's other two; any
+// more share grey.
+function modelColor(r, p) {
+  const i = ((r.models || {})[p.engine] || []).indexOf(p.model), kind = kinds[p.engine] || p.engine;
+  if (i <= 0) return colorOf(p.engine);
+  return i < 3 && KIND_COLOR[kind] && kind !== 'comfyui' ? `var(--c-${kind}-${i + 1})` : 'var(--c-other)';
+}
+
+// The stretch of time both throughput charts are zoomed to, [from, to], or
+// null for the whole range.
+let tputZoom = null;
+function zoomThroughput(v) {
+  // At least a minute, so a short drag still shows something.
+  if (v && v[1] - v[0] < 60) { const m = (v[0] + v[1]) / 2; v = [m - 30, m + 30]; }
+  tputZoom = v;
+  if (rv) renderThroughput(rv);
+}
+$('#tputReset').onclick = () => zoomThroughput(null);
+
 function renderThroughput(r) {
   if ($('#sec-tput').classList.contains('folded')) return;
-  const opts = {now: Date.parse(r.at) / 1000, range: RANGE_S[r.range] || 86400, color: colorOf};
-  drawRate($('#tputDecode'), r.throughput || [], 'decode', {...opts, title: 'DECODE t/s', empty: 'No decode rates in this range yet.'});
-  drawRate($('#tputPrompt'), r.throughput || [], 'prompt', {...opts, title: 'PREFILL t/s', empty: 'No prefill rates in this range yet.'});
-  const engs = [...new Set((r.throughput || []).map(p => p.engine))];
-  $('#tputLegend').innerHTML = engs.map(e => `<span><i style="background:${colorOf(e)}"></i>${esc(e)}</span>`).join('');
-  $('#tputMeta').textContent = `tokens per second of each request, last ${r.range} · ${(r.throughput || []).length} requests`;
+  const pts = r.throughput || [], now = Date.parse(r.at) / 1000, range = RANGE_S[r.range] || 86400;
+  const [v0, v1] = tputZoom || [now - range, now], inView = pts.filter(p => p.t >= v0 && p.t <= v1);
+  const long = p => p.fresh >= LONG_PROMPT, nLong = inView.filter(p => p.prompt > 0 && long(p)).length, lp = LONG_PROMPT / 1000 + 'k';
+  const opts = {now, range, view: tputZoom, onZoom: zoomThroughput, color: p => modelColor(r, p)};
+  drawRate($('#tputDecode'), pts, 'decode', {...opts, title: 'DECODE t/s', empty: 'No decode rates in this range yet.'});
+  drawRate($('#tputPrompt'), pts, 'prompt', {...opts, keep: long, title: `PREFILL t/s · prompts of ${lp}+ new tokens`,
+    note: p => `${p.fresh.toLocaleString()} new prompt tokens`, empty: `No prompts of ${lp}+ new tokens in this range yet.`});
+  const order = p => ((r.models || {})[p.engine] || []).indexOf(p.model);
+  const series = [...new Map(pts.map(p => [p.engine + '\x00' + (p.model || ''), p])).values()]
+    .sort((a, b) => a.engine.localeCompare(b.engine) || order(a) - order(b));
+  $('#tputLegend').innerHTML = series.map(p => `<span><i style="background:${modelColor(r, p)}"></i>${esc(p.engine)}${p.model ? ` · ${esc(p.model)}` : ''}</span>`).join('')
+    + `<span class="hint">drag across a chart to zoom · double-click to zoom out</span>`;
+  $('#tputReset').hidden = !tputZoom;
+  const when = tputZoom ? `${fullClock(v0)} → ${fullClock(v1)}` : `last ${r.range}`;
+  $('#tputMeta').textContent = `tokens per second of each request, ${when} · ${inView.length.toLocaleString()} requests, ${nLong.toLocaleString()} with a long prompt`;
 }
 
 // --- token ledger ---
@@ -154,7 +187,7 @@ function renderRecent(r) {
       <td class="r">${n(q.prompt, v => v.toLocaleString())}</td><td class="r">${n(q.cached, v => v.toLocaleString())}</td><td class="r">${n(q.output, v => v.toLocaleString())}</td>
       <td class="r">${n(q.prompt_tps, v => Math.round(v).toLocaleString())}</td><td class="r">${n(q.decode_tps, v => v.toFixed(1))}</td><td class="r">${n(q.first_token_s, v => v.toFixed(2) + 's')}</td><td class="r">${n(q.total_s, v => v.toFixed(1) + 's')}</td>
       <td><span class="src">${esc(q.source)}</span></td></tr>`;
-  }).join('')}</tbody></table>` : '<div class="empty-note" style="padding:14px">No requests recorded yet. TabbyAPI\'s are read from its log when baton starts it; other engines\' are seen through the gateway.</div>';
+  }).join('')}</tbody></table>` : '<div class="empty-note" style="padding:14px">No requests recorded yet. TabbyAPI\'s are read from its log when baton starts it, Strata\'s and Unsloth Studio\'s from their own request logs; other engines\' are seen through the gateway.</div>';
   $('#recentMeta').textContent = `newest first · ${rows.length} shown`;
   $('#sources').innerHTML = Object.entries(r.sources || {}).map(([e, s]) => `<span><span style="color:${colorOf(e)}">${esc(e)}</span>: ${esc(s)}</span>`).join('');
 }

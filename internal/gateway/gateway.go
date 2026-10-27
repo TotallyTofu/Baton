@@ -225,7 +225,7 @@ func (g *Gateway) infer(w http.ResponseWriter, r *http.Request) {
 	out := &sse{w: w}
 	out.f, _ = w.(http.Flusher)
 
-	if !g.b.Ready(name) {
+	if !g.b.ReadyFor(name, model) {
 		if h := g.b.Held(name); h != nil {
 			jsonErr(w, http.StatusServiceUnavailable, "gpu_reserved", h.Error(), 60)
 			return
@@ -234,6 +234,10 @@ func (g *Gateway) infer(w http.ResponseWriter, r *http.Request) {
 		done := make(chan error, 1)
 		go func() { done <- g.b.Activate(r.Context(), name, model, "gateway request for "+model) }()
 		start := time.Now()
+		usual := ""
+		if d := g.b.Usual(name, model); d > 0 {
+			usual = fmt.Sprintf(" (usually %ds)", int(d.Round(time.Second).Seconds()))
+		}
 		tick := time.NewTicker(5 * time.Second)
 		var aerr error
 	waiting:
@@ -244,7 +248,7 @@ func (g *Gateway) infer(w http.ResponseWriter, r *http.Request) {
 			case <-tick.C:
 				if stream {
 					out.start()
-					out.comment(fmt.Sprintf("starting %s, %ds", name, int(time.Since(start).Seconds())))
+					out.comment(fmt.Sprintf("starting %s, %ds%s", name, int(time.Since(start).Seconds()), usual))
 				}
 			}
 		}

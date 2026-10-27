@@ -105,9 +105,12 @@ var systemExe = map[string]bool{
 	"audiodg.exe": true, "sihost.exe": true, "ctfmon.exe": true, "runtimebroker.exe": true, "fontdrvhost.exe": true,
 }
 
-// ramHolders groups resident memory by engine, game, or app name.
+// ramHolders groups resident memory by engine, game, or app name. An
+// engine's group is named after its biggest process (strata.exe, not the
+// python server that started it).
 func ramHolders(snap *telemetry.Snapshot, tag map[int]string) []RAMHolder {
 	groups := map[string]*RAMHolder{}
+	biggest := map[string]uint64{}
 	for _, p := range snap.Procs {
 		if p.WorkingSet < 1<<20 {
 			continue
@@ -125,6 +128,9 @@ func ramHolders(snap *telemetry.Snapshot, tag map[int]string) []RAMHolder {
 		if g == nil {
 			g = &h
 			groups[key] = g
+		}
+		if p.WorkingSet > biggest[key] {
+			biggest[key], g.Name = p.WorkingSet, p.Name
 		}
 		g.MiB += int(p.WorkingSet >> 20)
 		g.Count++

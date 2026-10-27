@@ -186,3 +186,33 @@ func TestSaveAndOpen(t *testing.T) {
 		t.Fatalf("re-read record counted twice: %+v", c)
 	}
 }
+
+// How long a start usually takes is the median of the ones measured, per
+// model, else of the engine's others; with none measured it is unknown, and
+// it survives a restart.
+func TestStartTimes(t *testing.T) {
+	dir := t.TempDir()
+	r := Open(dir)
+	if d, n := r.Usual("strata", "swift"); d != 0 || n != 0 {
+		t.Fatalf("unmeasured = %v (%d), want unknown", d, n)
+	}
+	for _, s := range []float64{90, 30, 60} {
+		r.Started("strata", "swift", time.Duration(s*float64(time.Second)))
+	}
+	if d, n := r.Usual("strata", "swift"); d != time.Minute || n != 3 {
+		t.Fatalf("usual = %v (%d), want 1m0s of 3", d, n)
+	}
+	r.Started("strata", "iq3", 100*time.Second)
+	if d, _ := r.Usual("strata", "other"); d != 75*time.Second {
+		t.Fatalf("another model's = %v, want the engine's median 1m15s", d)
+	}
+	for range startKeep + 5 {
+		r.Started("tabby", "qwen", 40*time.Second)
+	}
+	if err := r.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if d, n := Open(dir).Usual("tabby", "qwen"); d != 40*time.Second || n != startKeep {
+		t.Fatalf("after reopen = %v (%d), want 40s of %d", d, n, startKeep)
+	}
+}

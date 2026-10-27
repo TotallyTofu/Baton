@@ -13,8 +13,10 @@ import (
 // free at the moment it starts it: a model picked in Studio (or loaded by its
 // model auto-switch) while TabbyAPI holds the cards gets what TabbyAPI left,
 // split across both cards with its vision projector on the CPU, and keeps that
-// layout after TabbyAPI is gone. Once such a load is done and idle, baton
-// unloads it and loads it again, so it is fitted to the cards as they are now.
+// layout after TabbyAPI is gone. Strata sizes its expert cache to the VRAM
+// free when its engine starts, the same way. Once such a load is done and
+// idle, baton unloads it and loads it again, so it is fitted to the cards as
+// they are now.
 
 type reseatMark struct {
 	freed time.Time // when the engines it displaced had let go of the cards
@@ -100,7 +102,7 @@ func (b *Broker) reload(ctx context.Context, e engine.Engine, model string, mark
 		return err
 	}
 	b.stage("loading %s", model)
-	if err := e.Acquire(ctx, model, func(p string) { b.stage("%s", p) }); err != nil {
+	if err := b.acquire(ctx, e, model); err != nil {
 		b.ev.Errorf("reload", name, "loading %s again failed: %v", model, err)
 		return err
 	}
