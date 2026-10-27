@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"baton/internal/engine"
 	"baton/internal/events"
 	"baton/internal/telemetry"
+	"baton/internal/win"
 )
 
 // fake is an engine whose state the test controls.
@@ -30,6 +32,17 @@ type fake struct {
 	stuck  bool // a release short of "stop" leaves its VRAM in place
 	disk   bool // keeps a disk KV cache: FlushKV waits
 	log    *actionLog
+	// The next probe from a marked tick (markedTick) runs beforeRead before it
+	// reads the state and afterRead after, each once: a test can hold a tick's
+	// probe while the worker works. The worker's own probes never run them.
+	beforeRead, afterRead func()
+}
+
+type markedTickKey struct{}
+
+// markedTick is a context for r.b.tick whose probes run the fakes' hooks.
+func markedTick(ctx context.Context) context.Context {
+	return context.WithValue(ctx, markedTickKey{}, true)
 }
 
 func (f *fake) FlushKV(_ context.Context, mode string, _ engine.Status, max time.Duration, _ func(string)) (engine.FlushResult, bool) {
@@ -65,14 +78,29 @@ func (f *fake) IsLLM() bool                     { return f.llm }
 func (f *fake) Upstream() (string, http.Header) { return "", nil }
 func (f *fake) Serves(m string) (bool, string)  { return m == f.cfg.Name, m }
 
-func (f *fake) Probe(context.Context, *telemetry.Snapshot) engine.Status {
+func (f *fake) Probe(ctx context.Context, _ *telemetry.Snapshot) engine.Status {
+	marked := ctx.Value(markedTickKey{}) != nil
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	var before, after func()
+	if marked {
+		before, after = f.beforeRead, f.afterRead
+		f.beforeRead, f.afterRead = nil, nil
+	}
+	f.mu.Unlock()
+	if before != nil {
+		before()
+	}
+	f.mu.Lock()
 	v := map[int]int{}
 	for _, g := range f.cfg.GPUs {
 		v[g] = f.vram
 	}
-	return engine.Status{Name: f.cfg.Name, Kind: f.cfg.Kind, GPUs: f.cfg.GPUs, Up: f.up, Loaded: f.load, Loading: f.ldng, Busy: f.busy, BusyWhy: "job", VRAMMiB: v, CanStart: true, Placed: f.placed}
+	st := engine.Status{Name: f.cfg.Name, Kind: f.cfg.Kind, GPUs: f.cfg.GPUs, Up: f.up, Loaded: f.load, Loading: f.ldng, Busy: f.busy, BusyWhy: "job", VRAMMiB: v, CanStart: true, Placed: f.placed}
+	f.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	return st
 }
 
 func (f *fake) Release(_ context.Context, mode string, _ engine.Status) error {
@@ -119,6 +147,46 @@ type rig struct {
 	tabby, unsloth, comfy *fake
 	log                   *actionLog
 	ctx                   context.Context
+
+	mu   sync.Mutex
+	free [2]int     // MiB free on each of the rig's cards
+	self []win.Proc // the test binary, the one process the rig's machine runs
+}
+
+// The rig's cards, a 16 GiB and a 12 GiB card as on the PC baton was built
+// for, with the free memory a test sets. The broker never reads this PC's
+// cards or its other processes: a test must not pass or fail on what happens
+// to be loaded or running. The test binary itself is there, so a claim can
+// name it (guest_test.go).
+var rigTotal = [2]int{16303, 12288}
+
+var selfProc = sync.OnceValue(func() []win.Proc {
+	ps, _ := win.Processes()
+	for _, p := range ps {
+		if p.PID == os.Getpid() {
+			return []win.Proc{p}
+		}
+	}
+	return nil
+})
+
+func (r *rig) setFree(gpu, mib int) {
+	r.mu.Lock()
+	r.free[gpu] = mib
+	r.mu.Unlock()
+}
+
+func (r *rig) snapshot() *telemetry.Snapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	snap := &telemetry.Snapshot{At: time.Now(), Procs: r.self, Tree: win.NewTree(r.self), Listeners: map[int]int{}, ByPID: map[int]map[int]telemetry.Use{}}
+	for i, total := range rigTotal {
+		free := r.free[i]
+		snap.GPUs = append(snap.GPUs, telemetry.GPU{GPUInfo: win.GPUInfo{
+			Index: i, Name: "Test GPU", MemTotal: uint64(total) << 20, MemFree: uint64(free) << 20, MemUsed: uint64(total-free) << 20,
+		}})
+	}
+	return snap
 }
 
 func newRig(t *testing.T) *rig {
@@ -141,13 +209,18 @@ func newRig(t *testing.T) *rig {
 		unsloth: mk("unsloth", "unsloth", true, "unload", "unload"),
 		comfy:   mk("comfyui", "comfyui", false, "free", "free"),
 		log:     log,
+		free:    rigTotal,
+		self:    selfProc(),
+	}
+	if len(r.self) == 0 {
+		t.Fatal("the test binary is not in the process list")
 	}
 	r.comfy.up = true
 	det, err := detect.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.b = New(cfg, telemetry.NewSampler(), events.Open(""), det, []engine.Engine{r.tabby, r.unsloth, r.comfy})
+	r.b = New(cfg, telemetry.NewFixed(r.snapshot), events.Open(""), det, []engine.Engine{r.tabby, r.unsloth, r.comfy})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	r.ctx = ctx
@@ -184,6 +257,47 @@ func TestSwitchReleasesHolderFirst(t *testing.T) {
 	}
 	if r.b.View(0).Holder != "unsloth" {
 		t.Fatal("unsloth should hold the GPUs")
+	}
+}
+
+// A tick that read tabby as loaded just before baton switched to unsloth
+// must not store that reading once the switch is done: tabby would look like
+// the newest load, and "newest wins" would release unsloth, undoing the
+// switch with nothing left loaded.
+func TestStaleProbeDoesNotUndoSwitch(t *testing.T) {
+	r := newRig(t)
+	r.tabby.set(func(f *fake) { f.up, f.load, f.vram = true, true, 12000 })
+	r.b.tick(r.ctx, false)
+
+	switched := make(chan struct{})
+	r.tabby.set(func(f *fake) {
+		// The tick has read tabby loaded; the switch runs before it is stored.
+		f.afterRead = func() {
+			if err := r.b.Activate(r.ctx, "unsloth", "", "test"); err != nil {
+				t.Error(err)
+			}
+			close(switched)
+			// The rest of a tick's probes (Strata's, TabbyAPI's log) take
+			// longer than Windows' clock step, so the stale reading is
+			// stored as strictly newer than the switch.
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	// The same tick reads unsloth only after the switch, loaded.
+	r.unsloth.set(func(f *fake) { f.beforeRead = func() { <-switched } })
+	r.b.tick(markedTick(r.ctx), false)
+	r.settle(t)
+
+	if got, want := r.log.String(), "release tabby stop, acquire unsloth"; got != want {
+		t.Fatalf("actions = %q, want %q", got, want)
+	}
+	if v := r.b.View(0); v.Holder != "unsloth" {
+		t.Fatalf("holder = %q, want unsloth", v.Holder)
+	}
+	for _, e := range r.b.ev.Since(0, 100) {
+		if e.Kind == "claim" || e.Kind == "collision" {
+			t.Errorf("a stale reading was acted on: %s %s", e.Kind, e.Msg)
+		}
 	}
 }
 
@@ -318,6 +432,47 @@ func TestStreamHoldsComfyKeepsLLM(t *testing.T) {
 	}
 	if got, want := r.log.String(), "release comfyui free, acquire tabby, release tabby stop, acquire comfyui"; got != want {
 		t.Fatalf("actions = %q, want %q", got, want)
+	}
+}
+
+// While streaming, the LLM stays as long as the encoding card keeps
+// min_free_mib free. Two readings in a row under it release the LLM, and it
+// comes back once the stream ends.
+func TestStreamHeadroomReleasesLLM(t *testing.T) {
+	r := newRig(t)
+	r.tabby.set(func(f *fake) { f.up, f.load, f.vram = true, true, 12000 })
+	r.setFree(0, 2000)
+	r.b.tick(r.ctx, false)
+	if err := r.b.Hook("stream-start", "apollo"); err != nil {
+		t.Fatal(err)
+	}
+	r.settle(t)
+	r.b.tick(r.ctx, false)
+	r.b.tick(r.ctx, false)
+	if got := r.log.String(); strings.Contains(got, "tabby") {
+		t.Fatalf("2000 MiB free: actions = %q, want tabby kept", got)
+	}
+
+	r.setFree(0, 500) // under the 768 MiB default
+	r.b.tick(r.ctx, false)
+	r.b.tick(r.ctx, false)
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(r.log.String(), "release tabby") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	r.settle(t)
+	if got, want := r.log.String(), "release tabby stop"; got != want {
+		t.Fatalf("500 MiB free: actions = %q, want %q", got, want)
+	}
+	if v := r.b.View(0); v.RestoreTo != "tabby" {
+		t.Fatalf("restore to %q, want tabby", v.RestoreTo)
+	}
+
+	r.setFree(0, rigTotal[0])
+	_ = r.b.Hook("stream-end", "apollo")
+	r.settle(t)
+	if got, want := r.log.String(), "release tabby stop, acquire tabby"; got != want {
+		t.Fatalf("after the stream: actions = %q, want %q", got, want)
 	}
 }
 

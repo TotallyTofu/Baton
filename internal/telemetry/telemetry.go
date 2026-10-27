@@ -72,6 +72,7 @@ type Sampler struct {
 	counters *win.GPUCounters
 	luidIdx  map[win.LUID]int // adapter -> NVML index; -1 = not an NVIDIA card
 	last     *Snapshot
+	fixed    func() *Snapshot // tests: the snapshot to return instead of reading the machine
 }
 
 func NewSampler() *Sampler {
@@ -81,6 +82,10 @@ func NewSampler() *Sampler {
 	}
 	return s
 }
+
+// NewFixed samples by calling read instead of the machine, so a test sees the
+// cards it describes and not whatever this PC holds at the moment.
+func NewFixed(read func() *Snapshot) *Sampler { return &Sampler{fixed: read} }
 
 // Last returns the most recent snapshot without sampling.
 func (s *Sampler) Last() *Snapshot {
@@ -93,6 +98,10 @@ func (s *Sampler) Last() *Snapshot {
 func (s *Sampler) Sample() *Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.fixed != nil {
+		s.last = s.fixed()
+		return s.last
+	}
 	snap := &Snapshot{At: time.Now(), ByPID: map[int]map[int]Use{}}
 	infos, err := win.GPUs()
 	if err != nil {

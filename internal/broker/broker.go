@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"baton/internal/config"
@@ -174,9 +175,13 @@ type Broker struct {
 	engines []engine.Engine
 	byName  map[string]engine.Engine
 
+	tickMu sync.Mutex // held through a tick
+
 	mu           sync.Mutex
 	snap         *telemetry.Snapshot
 	st           map[string]engine.Status
+	stSeq        map[string]uint64 // the probe behind st, in the order probes began
+	probes       atomic.Uint64     // numbers each probe as it begins
 	mode         Mode
 	modeWhy      string
 	modeSince    time.Time
@@ -240,7 +245,7 @@ func (b *Broker) SetRemote(fn func() (string, string)) {
 func New(cfg *config.Config, tel *telemetry.Sampler, ev *events.Log, det *detect.Detector, engines []engine.Engine) *Broker {
 	b := &Broker{
 		cfg: cfg, tel: tel, ev: ev, det: det, engines: engines,
-		byName: map[string]engine.Engine{}, st: map[string]engine.Status{},
+		byName: map[string]engine.Engine{}, st: map[string]engine.Status{}, stSeq: map[string]uint64{},
 		mode: Normal, modeSince: time.Now(), hooks: map[string]hookSig{},
 		headroomDone: map[string]bool{}, inflight: map[string]int{},
 		gateWait: map[string]gateEntry{}, gateRun: map[string]gateEntry{},
@@ -418,8 +423,13 @@ func (b *Broker) Run(ctx context.Context) {
 }
 
 func (b *Broker) tick(ctx context.Context, first bool) {
+	// One tick at a time: a second one, started by a hold or a hook while
+	// the poll runs, would act between a mode change and the op it submits
+	// (a hold's release) and release the same engine again.
+	b.tickMu.Lock()
+	defer b.tickMu.Unlock()
 	snap := b.tel.Sample()
-	statuses := b.probeAll(ctx, snap)
+	statuses, seq := b.probeAll(ctx, snap)
 
 	exclude := map[int]bool{}
 	for _, s := range statuses {
@@ -432,8 +442,11 @@ func (b *Broker) tick(ctx context.Context, first bool) {
 
 	b.mu.Lock()
 	b.snap, b.hits = snap, hits
-	for _, s := range statuses {
-		b.st[s.Name] = s
+	for i, s := range statuses {
+		if !b.setStatusLocked(s, seq[i]) {
+			statuses[i] = b.st[s.Name] // a release or start read it since
+			continue
+		}
 		b.settleAgroundLocked(s.Name, snap, s)
 	}
 	b.trackSinceLocked(statuses, first, now)
@@ -475,8 +488,10 @@ func (b *Broker) tick(ctx context.Context, first bool) {
 	b.reconcile(now)
 }
 
-func (b *Broker) probeAll(ctx context.Context, snap *telemetry.Snapshot) []engine.Status {
+// probeAll reads every engine at once, with the number of each read.
+func (b *Broker) probeAll(ctx context.Context, snap *telemetry.Snapshot) ([]engine.Status, []uint64) {
 	out := make([]engine.Status, len(b.engines))
+	seq := make([]uint64, len(b.engines))
 	var wg sync.WaitGroup
 	for i, e := range b.engines {
 		wg.Add(1)
@@ -484,11 +499,25 @@ func (b *Broker) probeAll(ctx context.Context, snap *telemetry.Snapshot) []engin
 			defer wg.Done()
 			pctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 			defer cancel()
+			seq[i] = b.probes.Add(1)
 			out[i] = e.Probe(pctx, snap)
 		}(i, e)
 	}
 	wg.Wait()
-	return out
+	return out, seq
+}
+
+// setStatusLocked keeps an engine's status read by probe number seq, unless
+// a probe that began later has been kept already. A tick's probe can
+// straddle a release or a start the worker runs meanwhile; its older reading
+// would bring back an engine just released, which then reads as the newest
+// load and pushes out the engine just started.
+func (b *Broker) setStatusLocked(s engine.Status, seq uint64) bool {
+	if seq < b.stSeq[s.Name] {
+		return false
+	}
+	b.st[s.Name], b.stSeq[s.Name] = s, seq
+	return true
 }
 
 // adoptHolderLocked works out who holds the cards when baton starts.
@@ -766,9 +795,10 @@ func (b *Broker) holds(s engine.Status, gpus []int) bool {
 func (b *Broker) fresh(ctx context.Context, e engine.Engine) engine.Status {
 	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	seq := b.probes.Add(1)
 	s := e.Probe(pctx, b.tel.Sample())
 	b.mu.Lock()
-	b.st[s.Name] = s
+	b.setStatusLocked(s, seq)
 	b.mu.Unlock()
 	return s
 }
@@ -891,12 +921,13 @@ func (b *Broker) waitFreed(ctx context.Context, e engine.Engine, gpus []int, bef
 	}
 	b.mu.Unlock()
 	for {
+		seq := b.probes.Add(1)
 		snap := b.tel.Sample()
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		s := e.Probe(pctx, snap)
 		cancel()
 		b.mu.Lock()
-		b.st[s.Name] = s
+		b.setStatusLocked(s, seq)
 		b.mu.Unlock()
 		held := b.leftOn(snap, s, gpus, before)
 		left := 0
