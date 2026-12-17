@@ -371,13 +371,14 @@ func parseStrataServer(line string) *strataInst {
 	at := slices.IndexFunc(args, func(a string) bool {
 		return strings.EqualFold(filepath.Base(a), "server.py") && strings.EqualFold(filepath.Base(filepath.Dir(a)), "serve")
 	})
+	module := false
 	if i := slices.Index(args, "-m"); at < 0 && i >= 0 && i+1 < len(args) && args[i+1] == "serve.server" {
-		at = i + 1
+		at, module = i+1, true
 	}
 	if at < 0 {
 		return nil
 	}
-	in, eng := &strataInst{}, "strata"
+	in, eng, named := &strataInst{}, "strata", false
 	for i := at + 1; i < len(args); i++ {
 		k, v, eq := strings.Cut(args[i], "=")
 		if !eq && i+1 < len(args) {
@@ -385,7 +386,7 @@ func parseStrataServer(line string) *strataInst {
 		}
 		switch k {
 		case "--engine":
-			eng = v
+			eng, named = v, true
 		case "--config":
 			in.config = v
 		case "--port":
@@ -399,6 +400,14 @@ func parseStrataServer(line string) *strataInst {
 	}
 	if !strings.EqualFold(eng, "strata") {
 		return nil // a scripted mock engine holds no card
+	}
+	if module && !named {
+		// "-m serve.server" with no --engine: Basalt forks Strata and runs the
+		// same module from its own tree with --engine-bin, so its server would
+		// otherwise be read as a Strata one on the fallback port, and released
+		// (or its engine killed) while basalt loads. Strata's own starts name
+		// the engine; a script naming serve\server.py needs no --engine.
+		return nil
 	}
 	return in
 }

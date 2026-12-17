@@ -296,6 +296,9 @@ func TestStrataServerCommandLines(t *testing.T) {
 		`python.exe D:\Strata\control\serve/server.py --config=C:\cfg.json --port=8081`:                                                                                                                      {config: `C:\cfg.json`, port: 8081},
 		// Strata's runtime host.
 		`D:\Strata\control\python\python.exe -m serve.server --engine strata --config C:\i.json --port 18500 --ready-file C:\r --owner-fd 0`: {config: `C:\i.json`, port: 18500},
+		// Basalt forks Strata and runs the same module from its own tree with
+		// --engine-bin: its server is Basalt's, not a Strata one.
+		`D:\Basalt\basalt\.venv\Scripts\python.exe -m serve.server --engine-bin D:\Basalt\basalt\bin\basalt.exe --config basalt_config.json --api-key local`: nil,
 		// A scripted engine for client tests holds no card; other Python isn't Strata.
 		`python.exe D:\Strata\control\serve\server.py --engine mock --port 8080`:                     nil,
 		`D:\Strata\control\python\python.exe D:\Strata\control\tools\strata_mcp.py --root C:\x`:      nil,
