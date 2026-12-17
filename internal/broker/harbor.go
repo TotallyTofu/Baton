@@ -432,6 +432,8 @@ func (b *Broker) Requests(rng time.Duration) RequestsView {
 			v.Sources[name] = "TabbyAPI's log when baton started it"
 		case s.Kind == "strata":
 			v.Sources[name] = "Strata's /metrics: every request, sent through the gateway or straight to it"
+		case s.Kind == "basalt" && s.Metered:
+			v.Sources[name] = "Basalt's /metrics: every request, sent through the gateway or straight to it"
 		case s.Kind == "unsloth" && s.Metered:
 			v.Sources[name] = "Studio's API monitor: every request, sent through the gateway or straight to it"
 		case b.cfg.Gateway.Enabled:

@@ -12,7 +12,7 @@ const tok = n => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M' : n >= 1e3
 const clock = t => new Date(t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false});
 const store = {get(k, d) { try { const v = localStorage.getItem('baton.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem('baton.' + k, JSON.stringify(v)); } catch (e) {} }};
 
-const KIND_COLOR = {tabby: 'var(--c-tabby)', unsloth: 'var(--c-unsloth)', strata: 'var(--c-strata)', comfyui: 'var(--c-comfyui)'};
+const KIND_COLOR = {tabby: 'var(--c-tabby)', unsloth: 'var(--c-unsloth)', strata: 'var(--c-strata)', basalt: 'var(--c-basalt)', comfyui: 'var(--c-comfyui)'};
 const FIXED_COLOR = {game: 'var(--c-game)', stream: 'var(--c-stream)', guest: 'var(--c-guest)', hold: 'var(--c-hold)', system: 'var(--c-system)', apps: 'var(--c-other)', driver: 'var(--faint)', other: 'var(--c-system)'};
 const MODES = {normal: ['Normal', 'var(--green)'], stream: ['Streaming', 'var(--c-stream)'], game: ['Game', 'var(--c-game)'], hold: ['Hold', 'var(--c-hold)']};
 let view = null, kinds = {}, models = [], lastModels = 0, evSeq = 0, evList = [];

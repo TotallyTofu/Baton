@@ -128,6 +128,20 @@ ready_timeout = "10m"
 #   "before_load_strict": true, "before_load_timeout_s": 900
 
 [[engine]]
+name = "basalt"
+kind = "basalt"             # Basalt (one model from basalt_config.json, started by its bat)
+url = "http://127.0.0.1:8083"
+dir = 'D:\Basalt\basalt'
+start = ['cmd.exe', '/c', 'Launch-basalt.bat']
+gpus = [0, 1]
+release = "stop"            # stop the server; a restart reloads exactly what basalt_config.json says
+show_window = false         # true: Basalt in its own console instead of baton's log viewer
+ready_timeout = "10m"
+serves = ["qwen4"]          # the alias basalt_config.json names; the loaded model's own name always works
+# The API key is the one the bat gives (--api-key); api_key_env / api_key_file
+# are only a fallback for a server started elsewhere.
+
+[[engine]]
 name = "comfyui"
 kind = "comfyui"            # ComfyUI (models load per job; release = /free)
 url = "http://127.0.0.1:8000"

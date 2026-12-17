@@ -46,8 +46,8 @@ in the background with a tray icon and a web dashboard.
 - [Go 1.26+](https://go.dev/dl/) to build it.
 - Any of the supported engines: [TabbyAPI](https://github.com/theroyallab/tabbyAPI),
   [Unsloth Studio](https://unsloth.ai), [Strata](https://github.com/Niko1221/Strata)
-  (the app or the terminal), [ComfyUI](https://github.com/comfyanonymous/ComfyUI)
-  (portable or Desktop).
+  (the app or the terminal), [Basalt](https://github.com/jesdga95/basalt),
+  [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (portable or Desktop).
 
 ## Set up
 
@@ -247,6 +247,24 @@ When baton isn't running it exits 0, so Strata still loads. The app copies a
 run config when it loads a model, so the hook takes effect from the next
 load. Strata's strict offline mode (`--offline`) refuses a `before_load`
 command.
+
+**Basalt.** One model, named in Basalt's `basalt_config.json`: its alias is
+what the gateway answers to, and the pack's own name works too. Baton starts
+`Launch-basalt.bat` hidden and stops it by ending its process tree, so a
+restart reloads exactly what the config says — like TabbyAPI. If you start
+Basalt yourself, baton still finds it by its folder and port. Its output goes
+to `%LOCALAPPDATA%\baton\logs\basalt.log`; `show_window = true` gives it its
+own console instead. The API key is the one the bat gives (`--api-key`), read
+from the running process, so a key you change there works right away.
+
+Basalt's server listens before its model is ready, so the card shows the load
+under way and its progress. `/metrics` says what it is doing — the request
+being read or generated and the ones waiting, so a switch waits for exactly
+those — and feeds the dashboard every finished request, whether it came
+through the gateway or straight to the port. `release = "unload"` keeps the
+server up and ends its engine (freeing its VRAM) instead of stopping it. Only
+one Basalt can run at a time: a request for its model frees whatever holds the
+cards, and what was loaded comes back after a game.
 
 **ComfyUI.** Release waits for the queue, then calls ComfyUI's `/free`. Baton
 follows ComfyUI Desktop when it moves to another port. Install the **gate

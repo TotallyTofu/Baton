@@ -121,7 +121,7 @@ type Model struct {
 
 type Engine struct {
 	Name    string `toml:"name"`
-	Kind    string `toml:"kind"` // tabby | unsloth | strata | comfyui
+	Kind    string `toml:"kind"` // tabby | unsloth | strata | basalt | comfyui
 	URL     string `toml:"url"`
 	GPUs    []int  `toml:"gpus"`
 	Enabled *bool  `toml:"enabled"`
@@ -264,9 +264,9 @@ func (c *Config) Validate() error {
 		}
 		names[e.Name] = true
 		switch e.Kind {
-		case "tabby", "unsloth", "strata", "comfyui":
+		case "tabby", "unsloth", "strata", "basalt", "comfyui":
 		default:
-			errs = append(errs, fmt.Sprintf("engine %q: kind must be tabby, unsloth, strata or comfyui", e.Name))
+			errs = append(errs, fmt.Sprintf("engine %q: kind must be tabby, unsloth, strata, basalt or comfyui", e.Name))
 		}
 		if e.Kind == "strata" && len(e.Start) > 0 {
 			// The Strata app starts its servers: baton asks it to load.
@@ -282,7 +282,7 @@ func (c *Config) Validate() error {
 			e.ReadyTimeout = D(10 * time.Minute)
 		}
 		if e.Release == "" {
-			e.Release = map[string]string{"tabby": "stop", "unsloth": "unload", "strata": "unload", "comfyui": "free"}[e.Kind]
+			e.Release = map[string]string{"tabby": "stop", "unsloth": "unload", "strata": "unload", "basalt": "stop", "comfyui": "free"}[e.Kind]
 		}
 		if e.GameRelease == "" {
 			e.GameRelease = e.Release

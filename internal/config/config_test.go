@@ -12,20 +12,25 @@ func TestExampleConfigLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Engines) != 4 {
-		t.Fatalf("engines = %d, want 4", len(c.Engines))
+	if len(c.Engines) != 5 {
+		t.Fatalf("engines = %d, want 5", len(c.Engines))
 	}
-	var comfy, strata Engine
+	var comfy, strata, basalt Engine
 	for _, e := range c.Engines {
 		switch e.Kind {
 		case "comfyui":
 			comfy = e
 		case "strata":
 			strata = e
+		case "basalt":
+			basalt = e
 		}
 	}
 	if strata.Release != "unload" || strata.GameRelease != "unload" || strata.Dir == "" {
 		t.Fatalf("strata: release %q game_release %q dir %q", strata.Release, strata.GameRelease, strata.Dir)
+	}
+	if basalt.Release != "stop" || basalt.GameRelease != "stop" || basalt.Dir == "" || len(basalt.Start) == 0 {
+		t.Fatalf("basalt: release %q game_release %q dir %q start %v", basalt.Release, basalt.GameRelease, basalt.Dir, basalt.Start)
 	}
 	// The Strata app starts Strata's servers; baton asks it to load.
 	bad := *c

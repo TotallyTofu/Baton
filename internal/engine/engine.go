@@ -128,6 +128,8 @@ func New(c config.Engine, env *Env) (Engine, error) {
 		return newUnsloth(c, env), nil
 	case "strata":
 		return newStrata(c, env), nil
+	case "basalt":
+		return newBasalt(c, env), nil
 	case "comfyui":
 		return newComfy(c, env), nil
 	}
