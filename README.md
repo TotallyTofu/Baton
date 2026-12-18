@@ -252,7 +252,10 @@ command.
 what the gateway answers to, and the pack's own name works too. Baton starts
 `Launch-basalt.bat` hidden and stops it by ending its process tree, so a
 restart reloads exactly what the config says — like TabbyAPI. If you start
-Basalt yourself, baton still finds it by its folder and port. Its output goes
+Basalt yourself, baton still finds it by its folder and port. The `url` must
+point where `basalt_config.json`'s `server.host` binds (loopback by default):
+if Basalt binds another address, point the url there too, or baton can't
+reach it. Its output goes
 to `%LOCALAPPDATA%\baton\logs\basalt.log`; `show_window = true` gives it its
 own console instead. The API key is the one the bat gives (`--api-key`), read
 from the running process, so a key you change there works right away.

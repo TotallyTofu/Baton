@@ -130,7 +130,7 @@ ready_timeout = "10m"
 [[engine]]
 name = "basalt"
 kind = "basalt"             # Basalt (one model from basalt_config.json, started by its bat)
-url = "http://127.0.0.1:8083"
+url = "http://127.0.0.1:8083"   # must be where basalt_config.json's server.host binds (loopback by default)
 dir = 'D:\Basalt\basalt'
 start = ['cmd.exe', '/c', 'Launch-basalt.bat']
 gpus = [0, 1]

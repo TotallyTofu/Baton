@@ -43,6 +43,7 @@ type fakeBasalt struct {
 	loadCode   int // the status POST /v1/load answers (0: 200 and it loads)
 	unloadCode int // the status POST /v1/unload answers (0: 200 and it unloads)
 	loadBody   map[string]any
+	slow       bool // answers after the probe timeout: the server is too busy to answer
 }
 
 func newFakeBasalt(t *testing.T) *fakeBasalt {
@@ -58,6 +59,9 @@ func (f *fakeBasalt) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, strings.TrimSpace(r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization")))
+	if f.slow {
+		time.Sleep(3 * time.Second) // past the probe's 1.5 s
+	}
 	switch r.URL.Path {
 	case "/health":
 		pct := "null"
@@ -284,8 +288,8 @@ func TestBasaltProbeDown(t *testing.T) {
 func TestBasaltProbeBusyPort(t *testing.T) {
 	f := newFakeBasalt(t)
 	r := newBasaltRig(t, f)
-	f.srv.Close()
-	r.setProcs(f, 12000) // the port is open in the table, the server just does not answer
+	f.set(func(f *fakeBasalt) { f.slow = true }) // up on its address, too busy to answer
+	r.setProcs(f, 12000)
 	st := r.probe()
 	if !st.Up || !st.Loaded || !st.Busy || st.BusyWhy != "API not answering (busy)" {
 		t.Fatalf("up=%v loaded=%v busy=%v %q", st.Up, st.Loaded, st.Busy, st.BusyWhy)
@@ -398,6 +402,43 @@ func TestBasaltRecordRequests(t *testing.T) {
 	r.mu.Unlock()
 	if again != 1 {
 		t.Fatalf("recorded %d requests after a second probe", again)
+	}
+}
+
+func TestBasaltProbePortOnAnotherAddress(t *testing.T) {
+	f := newFakeBasalt(t)
+	r := newBasaltRig(t, f)
+	f.srv.Close() // nothing listens where the url points
+	r.setProcs(f, 12000)
+	st := r.probe()
+	if st.Up || st.Busy {
+		t.Fatalf("up=%v busy=%v %q: a refusal is not work in flight", st.Up, st.Busy, st.BusyWhy)
+	}
+	if !strings.Contains(st.Err, "another address") {
+		t.Fatalf("err = %q", st.Err)
+	}
+}
+
+func TestBasaltProbeTimeoutIsBusy(t *testing.T) {
+	f := newFakeBasalt(t)
+	r := newBasaltRig(t, f)
+	f.set(func(f *fakeBasalt) { f.slow = true })
+	r.setProcs(f, 12000) // one of ours owns the port: up, too busy to answer
+	st := r.probe()
+	if !st.Up || !st.Busy || st.BusyWhy != "API not answering (busy)" {
+		t.Fatalf("up=%v busy=%v %q", st.Up, st.Busy, st.BusyWhy)
+	}
+}
+
+func TestBasaltProbeTimeoutWithNothingOnThePort(t *testing.T) {
+	f := newFakeBasalt(t)
+	r := newBasaltRig(t, f)
+	f.set(func(f *fakeBasalt) { f.slow = true })
+	// No processes, no listener: a Tailscale address whose listener is gone
+	// times out like a busy server, and must not read as one.
+	st := r.probe()
+	if st.Up || st.Busy || st.Loading {
+		t.Fatalf("up=%v busy=%v loading=%v %q", st.Up, st.Busy, st.Loading, st.BusyWhy)
 	}
 }
 

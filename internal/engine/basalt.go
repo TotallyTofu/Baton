@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -204,6 +205,17 @@ type basaltHealth struct {
 	Percent    *float64 `json:"percent"`
 }
 
+// isConnTimeout reports whether the probe timed out, as opposed to being
+// refused: a timeout means the server is there and too busy to answer, a
+// refusal means nothing listens at the url.
+func isConnTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 func (b *basalt) probeServer(ctx context.Context, st *Status, snap *telemetry.Snapshot) {
 	pctx, cancel := probeCtx(ctx)
 	defer cancel()
@@ -231,16 +243,25 @@ func (b *basalt) probeServer(ctx context.Context, st *Status, snap *telemetry.Sn
 		// The server answers 503 while it starts or loads its model
 		// (--health-loading 503 keeps a proxy from taking any 200 as ready).
 		st.Up, st.Loading = true, true
+	case isConnTimeout(err) && snap.Listeners[portOf(b.cfg.URL)] != 0 && len(st.PIDs) > 0:
+		// A timeout with one of ours on the port: the server is there but too
+		// busy to answer within the probe (a load or a long prompt can do
+		// that). A timeout alone proves nothing — on a Tailscale address a dead
+		// listener times out instead of refusing, and a stopped Basalt must
+		// not read as busy or a switch would wait it out.
+		st.Up, st.Loaded, st.Busy, st.BusyWhy = true, true, true, "API not answering (busy)"
 	case errors.As(err, &he):
 		st.Up = true
 		st.Err = err.Error()
 		st.Loaded = maxMiB(st.VRAMMiB) > 2048
-	case snap.Listeners[portOf(b.cfg.URL)] != 0 && len(st.PIDs) > 0:
-		// The port is open, so the server is up but too busy to answer.
-		st.Up, st.Loaded, st.Busy, st.BusyWhy = true, true, true, "API not answering (busy)"
 	default:
-		// Not answering: stopped, or still starting.
-		if b.managedRunning() || len(st.PIDs) > 0 {
+		// A refusal means nothing listens where the url points. The port may
+		// still be owned by one of ours, bound to another address (Basalt's
+		// server.host): that is a config mismatch, not work in flight, and a
+		// switch must not wait it out as busy.
+		if snap.Listeners[portOf(b.cfg.URL)] != 0 && len(st.PIDs) > 0 {
+			st.Err = fmt.Sprintf("%s is not answering on %s: port %d is owned by %s on another address (check the config's server host against url)", b.cfg.Name, b.cfg.URL, portOf(b.cfg.URL), b.cfg.Name)
+		} else if b.managedRunning() || len(st.PIDs) > 0 {
 			st.Loading = true
 			st.Detail = "loading model"
 		}
