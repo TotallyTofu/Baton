@@ -206,7 +206,17 @@ func fail(err error) {
 func cmdDaemon(cfg *config.Config, args []string) int {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	noTray := fs.Bool("no-tray", false, "no notification-area icon")
+	logFile := fs.Bool("log", false, "keep the daemon's output in the state dir's baton.log")
 	_ = fs.Parse(args)
+
+	// The Run key starts the daemon with --log: headless, its output would go
+	// to a hidden console and be lost, and a boot that never answers could not
+	// be read afterwards.
+	if *logFile && cfg.Daemon.StateDir != "" {
+		if f, err := os.OpenFile(filepath.Join(cfg.Daemon.StateDir, "baton.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			os.Stdout, os.Stderr = f, f
+		}
+	}
 
 	ln, err := net.Listen("tcp", cfg.Daemon.Listen)
 	if err != nil {
@@ -390,8 +400,9 @@ func cmdAutostart(args []string, cfgPath string) int {
 	}
 	exe, _ := os.Executable()
 	abs, _ := filepath.Abs(cfgPath)
-	// conhost --headless runs a console program with no window at all.
-	val := fmt.Sprintf(`"%s\System32\conhost.exe" --headless "%s" --config "%s" daemon`, os.Getenv("SystemRoot"), exe, abs)
+	// conhost --headless runs a console program with no window at all; --log
+	// keeps its output in the state dir's baton.log.
+	val := fmt.Sprintf(`"%s\System32\conhost.exe" --headless "%s" --config "%s" daemon --log`, os.Getenv("SystemRoot"), exe, abs)
 	if err := k.SetStringValue("baton", val); err != nil {
 		fail(err)
 	}
